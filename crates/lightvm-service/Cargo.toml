@@ -137,3 +137,7 @@ required-features = ["supervisor"]
 [[test]]
 name = "vmware_import_real"
 required-features = ["supervisor"]
+
+[[test]]
+name = "user_snapshots_real"
+required-features = ["supervisor"]
