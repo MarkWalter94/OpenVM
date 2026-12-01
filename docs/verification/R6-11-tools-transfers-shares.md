@@ -78,16 +78,23 @@ GNU toolchain, 2 build jobs, no QEMU:
 - Clippy `-D warnings` on the touched crates.
 - TOOLS.EXE built for x86_64 with the production flags and
   `-Wall -Wextra -Werror`; native tests `test_util`, `test_exec`,
-  `test_json`, `test_backoff` pass. `-m32 -c` compiles.
+  `test_json`, `test_backoff` pass.
+- Guest Tools package built with `packaging/tools/build.py` (Python 3.13.17,
+  WinLibs GCC 16.2.0 i686 MSVCRT r3, zip SHA-256
+  `805d3e022d005fe05a4bd53d80fef72fbb1f2ed8db6e14d51b6fa227980ffa8a`,
+  extracted to `E:\OpenVM-tests\toolchains\winlibs-i686`): i686 link with
+  `-Werror`, DLL import allowlist and PE subsystem 5.01 checks pass. Output
+  `E:\OpenVM-tests\tools-package`.
+- The same four native tests built as i686 and run on the host: pass.
+- `test_guest.py` (18) and `test_exec.py` (6) pass under Python 3.14.4 in
+  WSL Ubuntu (they are Linux tests: `O_DIRECTORY`, `/bin/sh`).
 
 ## Not verified
 
 - A real guest: Vista WebClient drive mapping and re-mapping, Mini-Redirector
   acceptance of the PROPFIND properties, concurrent WebDAV connections,
-  the single-instance mutex on XP, 64 KiB chunks against a real TOOLS.EXE.
-- The i686 link and the Tools package: this host has no
-  `i686-w64-mingw32` toolchain and no Python (`packaging/tools/build.py`).
-- TOOLS.PY tests (no Python on this host).
+  the single-instance mutex on XP, 64 KiB chunks against a real TOOLS.EXE,
+  installation of the new package over the running Tools.
 - The supervisor still serves one Tools RPC at a time; with a hung guest a
   begin or commit can take about 8 s.
 - Resume after a disconnect: an upload must start again.

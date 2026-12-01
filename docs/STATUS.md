@@ -362,8 +362,8 @@ A day of agent-driven work in an imported Windows Vista x86 guest (VB6 builds, a
 | --- | --- | --- |
 | Host: 64 KiB chunks, guest errors as IPC errors, `already_exists` before begin, commit receipt, upload expiry/`file_abort`/`tools_reset`, connection takeover, 12 s IPC deadline, specific limit errors, `exec` up to 1 h | `lightvm-service` `tests/tools.rs`, `tests/ipc.rs`; `lightvm-tools` `tests/control.rs`; `lightvm-proto`, `lightvm-mcp` unit tests | verified in simulation/test |
 | Host file channel without idle close | `lightvm-tools` `src/server.rs` tests | verified in simulation/test |
-| Guest: share remapping, file-channel retry, PROPFIND properties, concurrent WebDAV, single instance, inbox replace and codes, slot expiry | x64 build and native tests in `apps/guest-tools/windows/` | implemented; i686 package and real guest not verified |
-| TOOLS.PY with the same semantics | `packaging/tools/test_guest.py`, `test_exec.py` | implemented; not run (no Python on the development host) |
+| Guest: share remapping, file-channel retry, PROPFIND properties, concurrent WebDAV, single instance, inbox replace and codes, slot expiry | i686 package build (`build.py`), native tests on x64 and i686 | verified in simulation/test; real guest not verified |
+| TOOLS.PY with the same semantics | `packaging/tools/test_guest.py`, `test_exec.py` in WSL Ubuntu | verified in simulation/test |
 
 ## R2c work: Windows guests
 
