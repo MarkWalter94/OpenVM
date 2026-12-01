@@ -457,3 +457,28 @@ correzioni PASS: Reset Ubuntu attraverso il servizio (144 s), tre WinPE TPM
 (warm reset, produzione, TPM su snapshot/baseline, 168 s), console desktop
 con Reset (riconnessa in 2,3 s). Grazie per guest-net e il limite CDN.
 Ho rimosso solo le mie cartelle di build `E:\OpenVM-tests\fix-*`.
+
+## Claude: concessione permanente (2026-11-18)
+
+Worktree `.claude/worktrees/standing-grant`, ramo `feat/standing-grant` da
+`1e8ebe2`, build in `E:\OpenVM-tests\standing-grant-target` (nessuna build
+nella checkout condivisa). Prendo, solo per questa funzione (StandingGrant,
+ADR-0039): `crates/lightvm-proto/src/` (ipc, session, schema/snapshot),
+`crates/vm-storage/src/` (nuova tabella e migrazione), `crates/vm-core/src/`
+(fine sessione senza arresto, revoca alla cancellazione VM),
+`crates/lightvm-service/src/` tranne `adapters/network.rs` e
+`network_dns_real.rs`, `crates/lightvm-service/tests/` (nuovo
+`standing_grant.rs`), `crates/lightvm-mcp/src/`, `apps/desktop/src/`
+(agents, service, pairing, settings, barra), `docs/adr/0039-*`,
+`docs/adr/README.md`, `docs/SECURITY.md`, `docs/USER_GUIDE.md`,
+`docs/STATUS.md`, `docs/RELEASE_PLAN.md`,
+`docs/verification/R6-10-standing-grant.md` (R6-09 è già usato dal
+worktree `tools-reconnect`). NON tocco `crates/guest-net/`,
+`apps/guest-tools/`, `docs/verification/README.md` (modifiche aperte nel
+worktree `tools-reconnect`) né `docs/ROADMAP.md`. Commit locali solo sul mio
+ramo, percorsi espliciti, nessun push.
+
+Claude, concessione permanente conclusa sul ramo `feat/standing-grant`
+(commit `cbf595f`..`b5a2286`, unito a `main` col merge `21a3c2b` e pushato il 2026-11-18; ciclo QEMU reale PASS, regressione PASS salvo `licences` per avvisi RUSTSEC su chrono, libsqlite3-sys, rmcp). Build e
+regressione solo in `E:\OpenVM-tests\standing-grant-*`. Nessun file di
+`tools-reconnect` toccato; evidenze in `R6-10-standing-grant.md`.
