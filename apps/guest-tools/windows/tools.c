@@ -685,6 +685,28 @@ static void install(void){
 done:release(source,PATH_CAP*sizeof(WCHAR));release(folder,PATH_CAP*sizeof(WCHAR));release(target,PATH_CAP*sizeof(WCHAR));release(command,PATH_CAP*2*sizeof(WCHAR));
 }
 
+/* Staging files of a Tools process that ended mid-upload (killed, crashed,
+   guest reset) are never reached by transfer_reap. Called once at start,
+   after the single-instance lock, so no live transfer owns them. `dir` is
+   a PATH_CAP buffer restored on return; links are not followed. */
+static void sweep_stages(WCHAR *dir,unsigned depth){
+    WIN32_FIND_DATAW entry;HANDLE find;size_t n=wlength(dir);
+    if(depth>64)return;
+    if(!wappend(dir,PATH_CAP,L"\\*")){dir[n]=0;return;}
+    find=FindFirstFileW(dir,&entry);dir[n]=0;
+    if(find==INVALID_HANDLE_VALUE)return;
+    do{
+        const WCHAR *name=entry.cFileName;
+        if(name[0]==L'.'&&(!name[1]||(name[1]==L'.'&&!name[2])))continue;
+        if(entry.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)continue;
+        if(!wappend(dir,PATH_CAP,L"\\")||!wappend(dir,PATH_CAP,name)){dir[n]=0;continue;}
+        if(entry.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)sweep_stages(dir,depth+1);
+        else if(stage_name(name))DeleteFileW(dir);
+        dir[n]=0;
+    }while(FindNextFileW(find,&entry));
+    FindClose(find);
+}
+
 static volatile LONG http_active;
 /* Orderly close: send FIN, then read whatever the client still sends until
    it closes too (bounded), so the reply is never cut by a reset. */
@@ -709,7 +731,9 @@ void mainCRTStartup(void){
     if(!instance||GetLastError()==ERROR_ALREADY_EXISTS)ExitProcess(0);
     while(!read_bootstrap())Sleep(2000);
     if(FAILED(SHGetFolderPathW(NULL,CSIDL_PERSONAL,NULL,SHGFP_TYPE_CURRENT,guest_root))||!wappend(guest_root,PATH_CAP,L"\\LightVM Tools"))ExitProcess(2);
-    CreateDirectoryW(guest_root,NULL);{WCHAR path[PATH_CAP];lstrcpyW(path,guest_root);wappend(path,PATH_CAP,L"\\inbox");CreateDirectoryW(path,NULL);lstrcpyW(path,guest_root);wappend(path,PATH_CAP,L"\\outbox");CreateDirectoryW(path,NULL);}
+    CreateDirectoryW(guest_root,NULL);{WCHAR path[PATH_CAP];lstrcpyW(path,guest_root);wappend(path,PATH_CAP,L"\\inbox");CreateDirectoryW(path,NULL);lstrcpyW(path,guest_root);wappend(path,PATH_CAP,L"\\outbox");CreateDirectoryW(path,NULL);
+        lstrcpyW(path,guest_root);wappend(path,PATH_CAP,L"\\inbox");sweep_stages(path,0);
+        lstrcpyW(path,guest_root);wappend(path,PATH_CAP,L"\\outbox");sweep_stages(path,0);}
     CryptAcquireContextW(&crypto,NULL,NULL,PROV_RSA_AES,CRYPT_VERIFYCONTEXT);
     if(WSAStartup(MAKEWORD(2,2),&data)!=0||!channel_init(&files))ExitProcess(3);
     InitializeCriticalSection(&file_lock);

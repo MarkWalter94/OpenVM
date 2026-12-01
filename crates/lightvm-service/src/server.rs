@@ -865,6 +865,25 @@ async fn send<W: AsyncWrite + Unpin>(w: &mut W, m: &ServerMessage, max: u32) -> 
     frame::write_frame_bytes(w, &payload, max).await
 }
 
+/// Request rate over the per-connection limit: nothing was attempted, so
+/// the call can be repeated after the wait named in the message and in
+/// `details.retry_after_ms` (at least 1 ms).
+fn rate_limited(request_id: Option<RequestId>, wait: Duration) -> ServerMessage {
+    let ms = wait.as_millis().clamp(1, u128::from(u32::MAX));
+    ServerMessage::Error {
+        request_id,
+        error: ReplyError::Operational(
+            PublicError::new(
+                ErrorCode::ResourceLimit,
+                format!("request rate over the limit; retry in {ms} ms"),
+            )
+            .with_detail("reason", "rate_limited")
+            .with_detail("retry_after_ms", ms.to_string())
+            .with_retryable(true),
+        ),
+    }
+}
+
 fn err(request_id: Option<RequestId>, e: ErrorCode, msg: &str) -> ServerMessage {
     ServerMessage::Error {
         request_id,
@@ -1140,10 +1159,7 @@ async fn handle_connection(shared: Arc<Shared>, stream: BoxedStream, peer: PeerI
                         pending_calls.insert(request_id, p);
                     }
                     if !bucket.try_acquire() {
-                        let m = err(Some(request_id), ErrorCode::ResourceLimit, &format!(
-                            "request rate over the limit; retry in {} ms",
-                            bucket.retry_after().as_millis()
-                        ));
+                        let m = rate_limited(Some(request_id), bucket.retry_after());
                         note_reply(&shared, &mut pending_calls, &m);
                         if send(&mut wr, &m, max).await.is_err() { Flow::Close(None) } else { Flow::Continue }
                     } else if matches!(

@@ -38,5 +38,11 @@ int main(void){
     taken[0]=L'Z';taken[1]=L'X';assert(map_free_letter(1UL<<('Y'-'A'),taken,4)==L'W');
     assert(map_free_letter(0x03FFFFC0UL,taken,4)==0);
     assert(map_free_letter(0x03FFFF80UL,taken,4)==L'G');
+    /* Orphaned staging names. */
+    assert(stage_name(L".lightvm-transfer-0a1b"));
+    assert(!stage_name(L".lightvm-transfer-"));
+    assert(!stage_name(L".lightvm-transfe"));
+    assert(!stage_name(L"lightvm-transfer-0a1b"));
+    assert(!stage_name(L"report.txt"));
     puts("Guest helpers: PASS");return 0;
 }

@@ -490,6 +490,24 @@ async fn rate_limit_per_connection() {
             ServerMessage::Response { .. } => ok += 1,
             m => {
                 assert_eq!(public_error(&m), Some(ErrorCode::ResourceLimit));
+                // Nothing was attempted: the call can be repeated after the
+                // named wait, which is never zero.
+                let ServerMessage::Error {
+                    error: ReplyError::Operational(e),
+                    ..
+                } = &m
+                else {
+                    panic!("expected an operational error: {m:?}");
+                };
+                assert!(e.retryable);
+                let details = e.details.as_ref().expect("details");
+                assert_eq!(
+                    details.get("reason").map(String::as_str),
+                    Some("rate_limited")
+                );
+                let wait: u64 = details["retry_after_ms"].parse().unwrap();
+                assert!(wait >= 1);
+                assert!(e.message.contains(&format!("retry in {wait} ms")));
                 limited += 1;
             }
         }

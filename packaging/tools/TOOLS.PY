@@ -144,6 +144,22 @@ class GuestFiles:
             root = directory / name
             root.mkdir(parents=True, exist_ok=True, mode=0o700)
             self.roots[name] = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            self.sweep(root)
+
+    @staticmethod
+    def sweep(root):
+        """Staging files of a Tools process that ended mid-upload are never
+        reaped. Only one instance runs (the WebDAV port is bound first), so
+        none belongs to a live transfer. Links are not followed."""
+        for folder, directories, names in os.walk(root, followlinks=False):
+            for name in names:
+                if name.startswith(".lightvm-transfer-") and len(name) > len(".lightvm-transfer-"):
+                    path = os.path.join(folder, name)
+                    try:
+                        if not os.path.islink(path):
+                            os.unlink(path)
+                    except OSError:
+                        pass
 
     def parent(self, request):
         parts = components(request["path"])

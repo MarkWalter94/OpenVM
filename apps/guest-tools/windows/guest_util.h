@@ -73,4 +73,11 @@ static WCHAR map_free_letter(DWORD drives,const WCHAR *taken,unsigned count){
     }
     return 0;
 }
+/* Staging file of an upload in progress: ".lightvm-transfer-" plus the
+   transfer id. Only Tools creates them; one left at start-up is orphaned. */
+static int stage_name(const WCHAR *name){
+    static const WCHAR prefix[]=L".lightvm-transfer-";unsigned i;
+    for(i=0;prefix[i];++i)if(name[i]!=prefix[i])return 0;
+    return name[i]!=0;
+}
 #endif

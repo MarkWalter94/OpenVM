@@ -131,7 +131,7 @@ Items from a day of agent-driven work in an imported Windows Vista guest. Fixed 
 
 | # | Item | Status |
 | --- | --- | --- |
-| 0 | Shared folders host → guest (read-only, optional read-write output folder) usable in agent sessions | `R6-11`, verified on the real Vista guest (mapping, remap, idle, 20 MB both ways); `cmd >` redirection to the share unreliable on Vista, stale inbox staging files after a killed Tools open |
+| 0 | Shared folders host → guest (read-only, optional read-write output folder) usable in agent sessions | `R6-11`, verified on the real Vista guest (mapping, remap, idle, 20 MB both ways); `cmd >` redirection to the share unreliable on Vista |
 | 1 | Tools calls never left hanging; immediate error on disconnect | `R6-11` (12 s IPC deadline, `tools_disconnected`, connection takeover) |
 | 2, 6-ter | Recoverable transfers: stale begin cleanup, expiry, abort, channel reset without a guest reboot | `R6-11` (expiry, `file_abort`, `tools_reset`); resume after a disconnect open |
 | 3 | Tools/guest TCP stability on Vista (`reset_by_guest`) | `R6-09`; no spontaneous reset in the `R6-11` Vista run |

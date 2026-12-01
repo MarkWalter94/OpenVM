@@ -146,10 +146,17 @@ Limits found:
 - Without `LOCK` (DAV class 1 only) Vista refuses every write on the share,
   so the class 2 emulation stays.
 - 16 KiB chunks sent as fast as possible reach the IPC request rate limit
-  after about 2 MB; the error says "retry in 0 ms" but is marked not
-  retryable.
+  after about 2 MB. The error said "retry in 0 ms" and was marked not
+  retryable; fixed afterwards: it is retryable, names a wait of at least
+  1 ms and carries `details.reason = rate_limited` and `retry_after_ms`
+  (`tests/ipc.rs` `rate_limit_per_connection`).
 - A staging file `.lightvm-transfer-*` of an upload begun by a Tools process
-  that was then killed stays in the inbox; Tools does not clean it at start.
+  that was then killed stayed in the inbox. Fixed afterwards: at start, after
+  the single-instance check, TOOLS.EXE and TOOLS.PY remove staging files
+  left in inbox and outbox, subfolders included, without following links
+  (`test_util.c` for the name rule, a host harness for the Windows sweep,
+  `test_guest.py` `test_orphaned_stages_are_removed_at_start`). Not yet
+  re-run in the guest.
 - Before the update, the October lab TOOLS.EXE installed in the guest was
   running but never connected to this supervisor; it was replaced, not
   investigated.

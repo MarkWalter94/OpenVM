@@ -116,6 +116,26 @@ class Files(unittest.TestCase):
         self.assertEqual(self.files.transfers, {})
         self.assertEqual(list((self.root/'inbox').iterdir()), [])
         self.assertTrue(self.begin(b'x', 'extra') not in tokens)
+    def test_orphaned_stages_are_removed_at_start(self):
+        # A Tools process killed mid-upload leaves its staging files behind.
+        sub = self.root/'inbox'/'build'; sub.mkdir()
+        (self.root/'inbox'/'.lightvm-transfer-aa').write_bytes(b'x')
+        (sub/'.lightvm-transfer-bb').write_bytes(b'y')
+        (self.root/'outbox'/'.lightvm-transfer-cc').write_bytes(b'z')
+        (self.root/'inbox'/'.lightvm-transfer-').write_bytes(b'kept')
+        (self.root/'inbox'/'report.txt').write_bytes(b'kept')
+        outside = pathlib.Path(self.temp.name + '-outside'); outside.mkdir()
+        (outside/'.lightvm-transfer-dd').write_bytes(b'kept')
+        (self.root/'inbox'/'link').symlink_to(outside, target_is_directory=True)
+        try:
+            restarted = guest.GuestFiles(self.root)
+            for fd in restarted.roots.values(): guest.os.close(fd)
+            self.assertEqual(sorted(p.name for p in (self.root/'inbox').iterdir()), ['.lightvm-transfer-', 'build', 'link', 'report.txt'])
+            self.assertEqual(list(sub.iterdir()), [])
+            self.assertEqual(list((self.root/'outbox').iterdir()), [])
+            self.assertTrue((outside/'.lightvm-transfer-dd').exists())
+        finally:
+            (outside/'.lightvm-transfer-dd').unlink(); outside.rmdir()
     def test_list_reports_name_size_and_kind(self):
         self.upload(b'abc')
         (self.root/'inbox/folder').mkdir()
