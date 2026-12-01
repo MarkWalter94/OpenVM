@@ -131,7 +131,7 @@ Items from a day of agent-driven work in an imported Windows Vista guest. Fixed 
 
 | # | Item | Status |
 | --- | --- | --- |
-| 0 | Shared folders host → guest (read-only, optional read-write output folder) usable in agent sessions | `R6-11`, verified on the real Vista guest (mapping, remap, idle, 20 MB both ways); `cmd >` redirection to the share unreliable on Vista; cleanup of orphaned staging files at Tools start not yet run in a guest |
+| 0 | Shared folders host → guest (read-only, optional read-write output folder) usable in agent sessions | `R6-11`, verified on the real Vista guest (mapping, remap, idle, 20 MB both ways); `cmd >` redirection to the share unreliable on Vista; orphaned staging files removed at Tools start and an abandoned upload reaped after 120 s idle, both seen in the Vista guest |
 | 1 | Tools calls never left hanging; immediate error on disconnect | `R6-11` (12 s IPC deadline, `tools_disconnected`, connection takeover) |
 | 2, 6-ter | Recoverable transfers: stale begin cleanup, expiry, abort, channel reset without a guest reboot | `R6-11` (expiry, `file_abort`, `tools_reset`); resume after a disconnect open |
 | 3 | Tools/guest TCP stability on Vista (`reset_by_guest`) | `R6-09`; no spontaneous reset in the `R6-11` Vista run |
@@ -139,12 +139,12 @@ Items from a day of agent-driven work in an imported Windows Vista guest. Fixed 
 | 5 | `exec` for long processes | `R6-11` (deadline up to 1 h); detached jobs with incremental output open |
 | 6 | Bulk transfer: folders or archives, larger chunks | 64 KiB chunks in `R6-11` (20 MB in 4.7 s on Vista, commit no longer times out); folder upload open (shared folders are the intended path) |
 | 6-bis | Declared limits, specific errors, commit receipt, inbox stat/list | `R6-11` |
-| 8 | Guest UI inspection to read control values instead of screenshots | `vm_ui_tree` and `vm_ui_invoke` exist (ADR-0036); missing: a run on VB6 controls in the Vista guest with `ui_inspect` enabled |
-| 9 | Wait primitives: window/text appears, process ends | `R6-14`: MCP `vm_wait_ui` (element appears or disappears) and `vm_guest_exec_wait` (job ends), polling in the adapter; missing: real guest run |
-| 10 | Keyboard: documented reliable combinations (Ctrl+A in VB6 TextBox), Unicode text via Tools | `R6-13`: `type_text` Tools call and MCP `vm_guest_type_text`, qcode aliases (`period` → `dot`), keyboard help; missing: real Vista run |
-| 11 | Guest clock sync on Tools reconnect | `R6-13`: host-only `clock_set` at each connection and every 10 minutes, `tools.clock_sync` setting, drift in the agent view; QEMU `-rtc` left unchanged (findings recorded); missing: real Vista run |
-| 12 | Endpoint allowlist: host names mapped to approved endpoints | `R6-12`: `NetworkEndpoint.aliases` (up to 8) resolved by the guest DNS, field in the VM settings; missing: real Windows guest run |
-| 13 | Summary of connections refused by the allowlist | `R6-12`: bounded per-run summary of refused destinations and DNS names in the VM status, agent view and MCP `vm_status`, audit at run end, Dashboard line; missing: real guest run |
+| 8 | Guest UI inspection to read control values instead of screenshots | `vm_ui_tree` and `vm_ui_invoke` on VB6 controls in the Vista guest (`R6-14`): window, buttons, TextBox value and focus readable, `set_value` and `invoke` work (control types fixed in TOOLS.EXE); open: VB6 Labels are windowless and invisible to UI Automation |
+| 9 | Wait primitives: window/text appears, process ends | `R6-14`: MCP `vm_wait_ui` (element appears or disappears) and `vm_guest_exec_wait` (job ends), polling in the adapter; missing: a run through an approved MCP session on the guest |
+| 10 | Keyboard: documented reliable combinations (Ctrl+A in VB6 TextBox), Unicode text via Tools | `R6-13`: `type_text` Tools call and MCP `vm_guest_type_text`, qcode aliases (`period` → `dot`), keyboard help; Unicode typing into a VB6 TextBox verified on the Vista guest |
+| 11 | Guest clock sync on Tools reconnect | `R6-13`: host-only `clock_set` at each connection and every 10 minutes, `tools.clock_sync` setting, drift in the agent view; QEMU `-rtc` left unchanged (findings recorded); the Vista guest one hour behind was set to the host time after the Tools connected |
+| 12 | Endpoint allowlist: host names mapped to approved endpoints | `R6-12`: `NetworkEndpoint.aliases` (up to 8) resolved by the guest DNS, field in the VM settings; alias resolved by the Vista guest through the search suffix |
+| 13 | Summary of connections refused by the allowlist | `R6-12`: bounded per-run summary of refused destinations and DNS names in the VM status, agent view and MCP `vm_status`, audit at run end, Dashboard line; seen on the Vista guest (NetBIOS, DNS names, TCP SYN) |
 | 14 | Official CLI distributed with LightVM, stable documented errors | open |
 | 15 | Convenience snapshot before tests and quick restore | open (user snapshots exist, ADR-0032) |
 | 16 | Screenshot crop and scale in the tool | open |

@@ -189,7 +189,7 @@ static void bstr_json(JOut *out,BSTR value){
 }
 static const char *control_type(int type){
     static const char *types[]={"Button","Calendar","CheckBox","ComboBox","Edit","Hyperlink","Image","ListItem","List","Menu","MenuBar","MenuItem","ProgressBar","RadioButton","ScrollBar","Slider","Spinner","StatusBar","Tab","TabItem","Text","ToolBar","ToolTip","Tree","TreeItem","Custom","Group","Thumb","DataGrid","DataItem","Document","SplitButton","Window","Pane","Header","HeaderItem","Table","TitleBar","Separator"};
-    return type>=30000&&type<30000+(int)(sizeof(types)/sizeof(types[0]))?types[type-30000]:"Custom";
+    return type>=UIA_ButtonControlTypeId&&type<UIA_ButtonControlTypeId+(int)(sizeof(types)/sizeof(types[0]))?types[type-UIA_ButtonControlTypeId]:"Custom";
 }
 static int32_t dimension(LONG left,LONG right){int64_t n=(int64_t)right-left;return n<0?0:(n>INT32_MAX?INT32_MAX:(int32_t)n);}
 static int tree_node(JOut *out,IUIAutomationElement *element,int parent,unsigned depth,unsigned max_depth,unsigned maximum,int *truncated){

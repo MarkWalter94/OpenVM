@@ -35,6 +35,29 @@ each of them is authorized, admitted and audited as before.
   session operation (default quota 10000).
 - Help: both tools in the tool list and with their own sections.
 
+Guest Tools fix found on the real guest:
+
+- TOOLS.EXE reported every UI element as `Custom`: the control type
+  table was indexed from 30000 (the UI Automation *property* ids) instead
+  of `UIA_ButtonControlTypeId` (50000). `control_type` matching in
+  `vm_wait_ui` could never find a `Window` or an `Edit`. Fixed; TOOLS.PY
+  is not affected (it reports AT-SPI role names).
+
+## Real guest run (Vista VB6 lab VM, 2026-12-01)
+
+A VB6 form compiled in the guest (TextBox, two Labels, CommandButton),
+UI inspection enabled for the run:
+
+- Before the fix every node was `Custom`; after it the tree reads
+  `Window 'R614 Prova'`, `Button 'Conferma'`, `Edit` with the TextBox
+  value and focus, `TitleBar` with its buttons.
+- VB6 Labels are windowless and do not appear in the tree at all: their
+  text (for example a result message set by the program) cannot be read
+  or waited for through UI Automation. A TextBox has no name (no label
+  association); its automation id is the VB6 control index.
+- `vm_wait_ui` and `vm_guest_exec_wait` were not run through an MCP
+  client: an agent session needs the user's approval in the app.
+
 ## Tests
 
 GNU toolchain, 2 build jobs, no QEMU:
@@ -45,11 +68,12 @@ GNU toolchain, 2 build jobs, no QEMU:
   bounds) and the catalogue checks (every tool has help, input and output
   schemas are objects, no host path fields).
 - Clippy `-D warnings` on `lightvm-mcp` (all targets).
+- Tools package rebuilt with `packaging/tools/build.py` (i686, import
+  checks pass) and installed in the lab guest; `test_util` passes.
 
 ## Not verified
 
 - The polling loops against a supervisor: the MCP tests have no fake
   guest Tools; the loops only reuse `vm_ui_tree` and
   `vm_guest_exec_poll` calls.
-- A real guest: VB6 windows and labels as UI Automation elements, a
-  window title appearing after a login.
+- The two MCP tools against the real guest through an approved session.

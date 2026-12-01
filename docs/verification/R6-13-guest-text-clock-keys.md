@@ -4,8 +4,8 @@
 - Scope: ADR-0031, ADR-0036; follow-up of R6-11
 - Origin: agent session in a Windows Vista x86 guest (VB6 applications,
   GUI scenarios), backlog items 10 (keyboard input) and 11 (guest clock)
-- Status: **implemented and verified in test**; real Vista and Linux
-  guests not run
+- Status: **implemented and verified in test**; typing and clock sync
+  verified on a real Vista guest; Linux guest not run
 
 ## Problems reported
 
@@ -127,11 +127,30 @@ code review of the change:
 - `test_guest.py` in WSL Ubuntu: 28 tests pass (clock and typing cases
   with mocked helpers, xdotool pause within the host deadline).
 
+## Real guest run (Vista VB6 lab VM, 2026-12-01)
+
+TOOLS.EXE built from `main` installed in the guest (user with
+administrator rights, the VM's usual Tools start):
+
+- Before the swap the old guest Tools answered the clock check with
+  `unsupported`: one `tools_call` audit event, feature `clock_sync`,
+  actor `system`; no repeat. The guest clock was one hour behind the
+  host (14.46 against 15.46: RTC in UTC read as local time).
+- After the new Tools connected the guest clock read 15.48.54 against
+  the host's 15:48:55: the clock was set (`SetSystemTime` succeeded with
+  this Tools process; a UAC-filtered token is still expected to give
+  `clock_denied`).
+- `type_text` into a VB6 TextBox (test form compiled in the guest):
+  `Caffè più €5` came out as typed; two Japanese characters became `??`
+  (ANSI control, code page 1252), as documented. The value read back by
+  `ui_tree` matched (`'Città è ok'` after `set_value`).
+- `ui_invoke` `set_value` with accented text and `invoke` of the VB6
+  button worked; the button's code ran.
+
 ## Not verified
 
-- `type_text` and `clock_set` on a real guest: VB6 (ANSI) controls,
-  surrogate pairs, UIPI refusals, `SetSystemTime` with a UAC-filtered token
-  on Vista (expected `clock_denied` unless Tools run elevated), XP.
+- `type_text` with surrogate pairs and UIPI refusals; `SetSystemTime`
+  with a UAC-filtered token (expected `clock_denied`); XP.
 - TOOLS.PY typing with real `xdotool`/`wtype`; clock as root.
 - Key aliases through a real QEMU (`input-send-event` with `dot`).
 - MCP `vm_guest_type_text` and `guest_clock` from a real client.

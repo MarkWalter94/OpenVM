@@ -4,7 +4,7 @@
 - Scope: ADR-0033; follow-up of R6-06 and R6-11
 - Origin: agent use in an imported Windows Vista guest with network mode
   `endpoints` (endpoint `sqlhost` → `127.0.0.1:14330`)
-- Status: **implemented, verified in test**; real Windows guest not run
+- Status: **implemented, verified in test and on a real Vista guest**
 
 ## Problems reported
 
@@ -83,10 +83,27 @@ GNU toolchain, 2 build jobs, no QEMU, after a code review of the change:
   with `supervisor` on the lib and the tests listed). rustfmt adds no
   difference on the changed code.
 
+## Real guest run (Vista VB6 lab VM, 2026-12-01)
+
+Supervisor built from `main`, VM "Vista VB6" (Vista SP2 x86, network
+mode `endpoints`, endpoint `sqlhost` with the alias `sqlalias` added for
+the run and removed afterwards):
+
+- `nslookup sqlalias` and `ping sqlalias` resolve through the DHCP search
+  suffix to `sqlalias.lightvm.internal` → `10.0.2.100`, as expected for a
+  single-label name; `www.example.com` gets `Non-existent domain`.
+- `network_refused` in the VM status after a few minutes: NetBIOS
+  broadcasts (UDP 10.0.2.255:137 and :138), DNS names the guest asked on
+  its own (`time.windows.com`, the antivirus update hosts,
+  `wpad.lightvm.internal`, `isatap.lightvm.internal`, a domain
+  controller lookup) and the names of the test, each with counts and
+  times. TCP attempts to the gateway port 21 and to `10.0.2.100:80`
+  appear as `not_an_endpoint`, three SYN each. ICMP to an address that
+  is not an endpoint is counted in `other_dropped`; Windows does not
+  send a SYN to an address that does not answer ARP, so such attempts
+  never reach the summary.
+
 ## Not verified
 
-- A real Windows guest (Vista or later) resolving an alias and a
-  single-label host name through the allowlist; the resolution order
-  above is the documented Windows behaviour, not observed.
 - The Dashboard line follows the VM list refreshes; it does not update
   on its own while nothing else changes.
