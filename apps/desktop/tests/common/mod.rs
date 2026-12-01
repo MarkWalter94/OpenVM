@@ -134,6 +134,7 @@ pub(crate) fn vm(n: u8, name: &str, state: VmState) -> VmSummary {
         name: VmName::parse(name).unwrap(),
         state,
         run_id: state.has_process().then(|| run_id(n)),
+        last_run_id: state.has_process().then(|| run_id(n)),
         config: lightvm_proto::VmConfig {
             tools: Default::default(),
             name: VmName::parse(name).unwrap(),
@@ -427,6 +428,7 @@ pub(crate) fn session(
         expires_at: at(52 * 60),
         lease_expires_at: at(8),
         input_owner: input,
+        standing_grant_id: None,
     }
 }
 

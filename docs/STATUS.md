@@ -100,7 +100,7 @@ Started on 2026-10-11 at the owner's request; like F1 and F2, **not usable for t
 
 Deviations recorded in `F4-01` (D-1…D-6): service-side gate in addition to the core checks; **credential-less local emergency endpoint** (only verb Emergency Stop, same-user ACL; see ADR-0009); revocation keeps the pairing credential; lease expiry, client loss and UI loss stop the session's VM; screenshots in 32 KiB chunks; input ownership defaults to the user, one live session.
 
-Open: the service does not report the last run id of a stopped VM (`VmSummary.run_id` is `None`), unlike its doc comment; the UI relies on disk usage for the install-media hint.
+Resolved on 2026-10-21: `VmSummary.run_id` is the current run only (present while a process exists, as the UI, MCP and transfers use it); the new additive `VmSummary.last_run_id` reports the most recent run from the catalog, also for a stopped VM and after a service restart (`f2` `a_stopped_vm_reports_its_last_run_across_restarts`). The install-media hint keeps using disk usage, because an imported VM holds a system without ever having run.
 
 ## F5 and F6 work started in parallel
 
@@ -340,6 +340,19 @@ Started on 2026-10-15 at the owner's request (ROADMAP 12, R6; declared exception
 | Product command lines (NAT, supervisor network) under WHPX, post-start check | `qemu-backend` `tests/real_qemu.rs::real_network_modes`, R6-06 §5 | verified on hardware (Windows, WHPX) |
 | End to end through the product (agent session, Ubuntu live desktop) | `lightvm-service` `tests/f4_real.rs::e2e_real_qemu_network_endpoints`, R6-06 §6 | partial: grant, attached stack, allowed set, audit with the session and revocation verified on hardware; guest traffic through a product-started stack not observed (guest UI automation at 2 GiB on a shared host) |
 | Windows guest client reaching a WCF service and SQL Server through the allowlist (the real case) | — | not verified |
+
+## R6 work: standing grant, unattended agent access (ADR-0039)
+
+Started on 2026-11-18 at the owner's request (declared exception to ROADMAP sections 4 and 7.3 and to ADR-0006; `docs/ROADMAP.md` unchanged). The user creates in **Agents** a standing grant for **one** VM (at most one live grant, at most 7 days): capabilities, endpoints, quotas and lease of each session. The catalog keeps the policy and the SHA-256 of its pairing credential (schema 12, `0012_standing_grant.sql`) and it survives restarts of LightVM. Requests presented with its credential are approved by the supervisor without a click when they conform, denied otherwise (never queued); the audit names the grant as the actor. Sessions of a grant end by expiry, lease loss or client loss **without stopping the VM** (owner decision D1); Emergency Stop and deleting the VM revoke the grant; a change of the VM's configuration suspends it until the user confirms it. The MCP adapter renews sessions by itself under a grant. Evidence: `docs/verification/R6-10-standing-grant.md`.
+
+| Item | Evidence | Declared outcome |
+| --- | --- | --- |
+| Catalog: one live grant, terminal states, baselines of a grant, revocation with the VM deletion in the same transaction | `vm-storage` `src/standing.rs` tests | verified in simulation/test |
+| Core: D1 (expiry, lease, client loss keep the VM running; UI close and host resume stop it), grant as audit actor, agent access switch leaves the grant's session | `vm-core` `tests/scenarios.rs::standing_grant_sessions_keep_the_vm_running_on_expiry_and_client_loss` | verified in simulation/test |
+| Service through the real IPC (§5 items 1–11 of the specification) | `lightvm-service` `tests/standing_grant.rs` (11 tests), role matrix in `tests/f4.rs` | verified in simulation/test |
+| MCP adapter: automatic renewal, reconnection after a restart, `help` | `lightvm-mcp` `tests/standing.rs` (5 tests) | verified in simulation/test |
+| App: Agents page, creation form, indicator, notice at start, pairing file kept and rewritten | `lightvm-desktop` `tests/standing_ui.rs` (10 tests), `src/service.rs` unit tests | verified in simulation/test |
+| Real QEMU cycle: three renewals, LightVM restart in the middle, VM still running, revocation | `tests/standing_grant_real.rs`, R6-10 §3 | verified on hardware (Windows, WHPX): three renewals without a click, LightVM restart in the middle, VM running between sessions, revocation in 0.88 s with the VM running |
 
 ## R2c work: Windows guests
 

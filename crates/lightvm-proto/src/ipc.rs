@@ -403,6 +403,27 @@ pub enum Request {
         /// New state.
         enabled: bool,
     },
+    /// Creates the standing grant (UI only, ADR-0039). Refused while another
+    /// grant is live. The reply carries its pairing credential, once.
+    CreateStandingGrant {
+        /// What the user grants.
+        spec: crate::StandingGrantSpec,
+    },
+    /// The live standing grant, if any (UI only).
+    GetStandingGrant,
+    /// Revokes the standing grant (UI only): its credential stops working
+    /// at once, also on open connections; its live session ends, the VM is
+    /// not stopped.
+    RevokeStandingGrant {
+        /// Grant.
+        grant_id: crate::StandingGrantId,
+    },
+    /// Confirms a suspended standing grant again with the current
+    /// configuration of its VM (UI only).
+    ConfirmStandingGrant {
+        /// Grant.
+        grant_id: crate::StandingGrantId,
+    },
     /// Pending session requests (UI only).
     ListSessionRequests,
     /// Approval of a session request (UI only).
@@ -582,6 +603,10 @@ impl Request {
             Self::Agent { .. } => "agent",
             Self::GetAgentAccess => "get_agent_access",
             Self::SetAgentAccess { .. } => "set_agent_access",
+            Self::CreateStandingGrant { .. } => "create_standing_grant",
+            Self::GetStandingGrant => "get_standing_grant",
+            Self::RevokeStandingGrant { .. } => "revoke_standing_grant",
+            Self::ConfirmStandingGrant { .. } => "confirm_standing_grant",
             Self::ListSessionRequests => "list_session_requests",
             Self::ApproveSession { .. } => "approve_session",
             Self::DenySession { .. } => "deny_session",
@@ -951,6 +976,10 @@ pub struct SessionInfo {
     pub lease_expires_at: UtcTimestamp,
     /// `true` if the session owns the input of its VM.
     pub input_owner: bool,
+    /// Standing grant that approved the session automatically (ADR-0039);
+    /// absent for a session approved by the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing_grant_id: Option<crate::StandingGrantId>,
 }
 
 /// A VM as seen by an agent session (no host details).
@@ -1027,9 +1056,14 @@ pub struct VmSummary {
     pub name: VmName,
     /// Current state as seen by the core (derived from the process and QMP).
     pub state: VmState,
-    /// Current run, if a process exists, or the last finished one.
+    /// Current run: present only while a process exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
+    /// Most recent run recorded in the catalog, current or finished; absent
+    /// for a VM that never started. Survives a service restart. Additive
+    /// field: older clients ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_id: Option<RunId>,
     /// Current configuration (resources and limits), for the VM settings.
     pub config: VmConfig,
     /// Configuration revision, to be given in `update_vm`.
@@ -1426,8 +1460,8 @@ pub enum ResponseBody {
     },
     /// Response to `vm_status`.
     Vm {
-        /// Status of the VM.
-        vm: VmSummary,
+        /// Status of the VM (boxed: it is the largest response).
+        vm: Box<VmSummary>,
     },
     /// Response to `create_vm`.
     VmCreated {
@@ -1572,6 +1606,11 @@ pub enum ResponseBody {
         verification_code: String,
         /// Lifetime of the request.
         expires_in_s: u64,
+        /// `true` when the request was decided by the standing grant of the
+        /// credential (ADR-0039): nobody compares the code, the decision is
+        /// already there for `await_session`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        standing: bool,
     },
     /// Response to `await_session`: session approved and bound to this
     /// connection.
@@ -1589,6 +1628,30 @@ pub enum ResponseBody {
     AgentAccess {
         /// State.
         enabled: bool,
+    },
+    /// Standing grant created (ADR-0039): its pairing credential, returned
+    /// here once and never again.
+    StandingGrantCreated {
+        /// The grant.
+        grant: crate::StandingGrant,
+        /// Pairing credential in hexadecimal (written to the pairing file,
+        /// never shown or logged).
+        #[schemars(extend("writeOnly" = true))]
+        credential: String,
+    },
+    /// Response to `get_standing_grant` and `confirm_standing_grant`.
+    StandingGrant {
+        /// The live grant, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<crate::StandingGrant>,
+        /// Its live session, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_session: Option<SessionId>,
+    },
+    /// Standing grant revoked.
+    StandingGrantRevoked {
+        /// Grant.
+        grant_id: crate::StandingGrantId,
     },
     /// Response to `list_session_requests`.
     SessionRequests {
@@ -1801,6 +1864,16 @@ impl std::fmt::Debug for ResponseBody {
                 .field("credential", &"<redacted>")
                 .field("expires_in_s", expires_in_s)
                 .finish(),
+            Self::StandingGrantCreated { grant, .. } => f
+                .debug_struct("StandingGrantCreated")
+                .field("grant", grant)
+                .field("credential", &"<redacted>")
+                .finish(),
+            Self::StandingGrant {
+                grant,
+                live_session,
+            } => fields!(StandingGrant, grant, live_session),
+            Self::StandingGrantRevoked { grant_id } => fields!(StandingGrantRevoked, grant_id),
             Self::EmergencyStop(v) => f.debug_tuple("EmergencyStop").field(v).finish(),
             Self::ParentLossPolicy { policy } => fields!(ParentLossPolicy, policy),
             Self::ShuttingDown => f.write_str("ShuttingDown"),
@@ -1835,11 +1908,13 @@ impl std::fmt::Debug for ResponseBody {
                 request_id,
                 verification_code,
                 expires_in_s,
+                standing,
             } => fields!(
                 SessionRequested,
                 request_id,
                 verification_code,
-                expires_in_s
+                expires_in_s,
+                standing
             ),
             Self::SessionGranted {
                 session_id,
@@ -2171,6 +2246,14 @@ pub enum ServiceEvent {
     ConnectionRevoked {
         /// Revoked connection.
         connection_id: ConnectionId,
+    },
+    /// A standing grant changed (ADR-0039): created, confirmed, suspended,
+    /// revoked, expired, a session approved or a request denied.
+    StandingGrant {
+        /// The grant after the change.
+        grant: crate::StandingGrant,
+        /// What changed.
+        change: crate::StandingGrantChange,
     },
     /// The agent sessions were stopped.
     AgentSessionsStopped {
