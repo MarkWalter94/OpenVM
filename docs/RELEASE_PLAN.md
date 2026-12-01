@@ -125,6 +125,30 @@ Workspace status (2026-10-10, Windows 11 host with Rust 1.99.0 MSVC): `cargo fmt
 | R2a | All Linux tests on a physical host listed in ADR-0016 | ADR-0016 |
 | R6 | Standing grant (unattended agent access, owner decision): real QEMU cycle with at least three accelerated session renewals, a LightVM restart in the middle, the VM still running, revocation | ADR-0039; `R6-10` |
 
+## R6 backlog from real agent use (Vista x86 guest)
+
+Items from a day of agent-driven work in an imported Windows Vista guest. Fixed items point to their evidence; the rest is open.
+
+| # | Item | Status |
+| --- | --- | --- |
+| 0 | Shared folders host → guest (read-only, optional read-write output folder) usable in agent sessions | host and guest fixes in `R6-11`; real Vista mapping through WebClient and the i686 Tools package open |
+| 1 | Tools calls never left hanging; immediate error on disconnect | `R6-11` (12 s IPC deadline, `tools_disconnected`, connection takeover) |
+| 2, 6-ter | Recoverable transfers: stale begin cleanup, expiry, abort, channel reset without a guest reboot | `R6-11` (expiry, `file_abort`, `tools_reset`); resume after a disconnect open |
+| 3 | Tools/guest TCP stability on Vista (`reset_by_guest`) | `R6-09`; real Vista re-run open |
+| 4 | Upload must not silently keep an existing file | `R6-11` (`already_exists`, `replace`) |
+| 5 | `exec` for long processes | `R6-11` (deadline up to 1 h); detached jobs with incremental output open |
+| 6 | Bulk transfer: folders or archives, larger chunks | 64 KiB chunks in `R6-11`; folder upload open (shared folders are the intended path) |
+| 6-bis | Declared limits, specific errors, commit receipt, inbox stat/list | `R6-11` |
+| 8 | Guest UI inspection to read control values instead of screenshots | open (ADR-0036 exists; check coverage of VB6 controls) |
+| 9 | Wait primitives: window/text appears, process ends | open |
+| 10 | Keyboard: documented reliable combinations (Ctrl+A in VB6 TextBox), Unicode text via Tools | open; the service log also shows QMP refusing the `period` key |
+| 11 | Guest clock sync on Tools reconnect | open |
+| 12 | Endpoint allowlist: host names mapped to approved endpoints | open |
+| 13 | Summary of connections refused by the allowlist | open |
+| 14 | Official CLI distributed with LightVM, stable documented errors | open |
+| 15 | Convenience snapshot before tests and quick restore | open (user snapshots exist, ADR-0032) |
+| 16 | Screenshot crop and scale in the tool | open |
+
 ## Open decisions
 
 ADRs in Proposed status (details in `docs/adr/`):

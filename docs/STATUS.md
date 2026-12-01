@@ -354,6 +354,17 @@ Started on 2026-11-18 at the owner's request (declared exception to ROADMAP sect
 | App: Agents page, creation form, indicator, notice at start, pairing file kept and rewritten | `lightvm-desktop` `tests/standing_ui.rs` (10 tests), `src/service.rs` unit tests | verified in simulation/test |
 | Real QEMU cycle: three renewals, LightVM restart in the middle, VM still running, revocation | `tests/standing_grant_real.rs`, R6-10 §3 | verified on hardware (Windows, WHPX): three renewals without a click, LightVM restart in the middle, VM running between sessions, revocation in 0.88 s with the VM running |
 
+## R6 work: Tools transfers and shared folders after real agent use
+
+A day of agent-driven work in an imported Windows Vista x86 guest (VB6 builds, application against SQL Server through the endpoint allowlist, about 40 GUI scenarios) exposed hanging Tools calls, uploads that failed silently or could only be recovered by rebooting the guest, a 120 s `exec` cap, slow 16 KiB chunks and unusable shared folders. The idle reset of the Tools channel is fixed by R6-09; the rest by R6-11. Evidence: `docs/verification/R6-11-tools-transfers-shares.md`.
+
+| Item | Evidence | Declared outcome |
+| --- | --- | --- |
+| Host: 64 KiB chunks, guest errors as IPC errors, `already_exists` before begin, commit receipt, upload expiry/`file_abort`/`tools_reset`, connection takeover, 12 s IPC deadline, specific limit errors, `exec` up to 1 h | `lightvm-service` `tests/tools.rs`, `tests/ipc.rs`; `lightvm-tools` `tests/control.rs`; `lightvm-proto`, `lightvm-mcp` unit tests | verified in simulation/test |
+| Host file channel without idle close | `lightvm-tools` `src/server.rs` tests | verified in simulation/test |
+| Guest: share remapping, file-channel retry, PROPFIND properties, concurrent WebDAV, single instance, inbox replace and codes, slot expiry | x64 build and native tests in `apps/guest-tools/windows/` | implemented; i686 package and real guest not verified |
+| TOOLS.PY with the same semantics | `packaging/tools/test_guest.py`, `test_exec.py` | implemented; not run (no Python on the development host) |
+
 ## R2c work: Windows guests
 
 Started on 2026-10-12 at the owner's request (ADR-0027); it does not change the MVP scope or any exit criterion, and R2c is not closed by it.
