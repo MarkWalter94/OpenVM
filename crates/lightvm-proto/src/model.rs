@@ -334,6 +334,9 @@ pub const FIRST_ENDPOINT_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 0,
 pub const LAST_ENDPOINT_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 0, 2, 254);
 /// Longest endpoint name or host name.
 pub const MAX_ENDPOINT_NAME_CHARS: usize = 253;
+/// Extra guest names ([`NetworkEndpoint::aliases`]) an endpoint can have at
+/// most.
+pub const MAX_ENDPOINT_ALIASES: usize = 8;
 
 /// An endpoint of the allowlist (ADR-0033), approved by the user in the VM
 /// settings: inside the guest `name` (DNS) or `virtual_ip`, port `port`;
@@ -352,6 +355,14 @@ pub struct NetworkEndpoint {
     /// Virtual address in the guest network
     /// ([`FIRST_ENDPOINT_IP`]..=[`LAST_ENDPOINT_IP`]).
     pub virtual_ip: std::net::Ipv4Addr,
+    /// Other names the guest may use for the same endpoint (for example the
+    /// host computer's name `PC-NAME` or a SQL client alias), at most
+    /// [`MAX_ENDPOINT_ALIASES`]; same syntax as `name`, each one also
+    /// resolves as `alias.lightvm.internal`. Aliases only resolve: the
+    /// endpoint is allowed, granted and audited by `name`. Absent when
+    /// empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 /// Checks a name of the DNS host syntax (labels of letters, digits and `-`).
@@ -383,29 +394,56 @@ fn check_dns_name(what: &str, n: &str) -> Result<(), crate::PublicError> {
     Ok(())
 }
 
+/// Lower case, no trailing dot.
+fn normalize_name(n: &str) -> String {
+    n.strip_suffix('.').unwrap_or(n).to_ascii_lowercase()
+}
+
+/// Checks a name the guest resolves (endpoint name or alias): DNS host
+/// syntax, not a numeric address, not under `lightvm.internal`.
+fn check_guest_name(what: &str, n: &str) -> Result<(), crate::PublicError> {
+    let invalid = |m: &str| crate::PublicError::invalid_argument(format!("{what}: {m}"));
+    check_dns_name(what, n)?;
+    let key = normalize_name(n);
+    if key
+        .split('.')
+        .all(|l| l.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(invalid("cannot be a numeric address"));
+    }
+    if key == "lightvm.internal" || key.ends_with(".lightvm.internal") {
+        return Err(invalid(
+            "must not end with `lightvm.internal` (added by LightVM)",
+        ));
+    }
+    Ok(())
+}
+
 impl NetworkEndpoint {
     /// Normalized name (lower case, no trailing dot).
     #[must_use]
     pub fn key(&self) -> String {
-        let n = self.name.strip_suffix('.').unwrap_or(&self.name);
-        n.to_ascii_lowercase()
+        normalize_name(&self.name)
+    }
+
+    /// Normalized names the guest resolves: [`Self::key`] first, then the
+    /// aliases in order.
+    pub fn guest_names(&self) -> impl Iterator<Item = String> + '_ {
+        std::iter::once(self.key()).chain(self.aliases.iter().map(|a| normalize_name(a)))
     }
 
     /// Structural checks of one endpoint.
     pub fn validate(&self) -> Result<(), crate::PublicError> {
         let invalid = crate::PublicError::invalid_argument;
-        check_dns_name("endpoint name", &self.name)?;
-        let key = self.key();
-        if key
-            .split('.')
-            .all(|l| l.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return Err(invalid("endpoint name: cannot be a numeric address"));
+        check_guest_name("endpoint name", &self.name)?;
+        if self.aliases.len() > MAX_ENDPOINT_ALIASES {
+            return Err(crate::PublicError::invalid_argument(format!(
+                "endpoint `{}`: at most {MAX_ENDPOINT_ALIASES} aliases",
+                self.name
+            )));
         }
-        if key == "lightvm.internal" || key.ends_with(".lightvm.internal") {
-            return Err(invalid(
-                "endpoint name: must not end with `lightvm.internal` (added by LightVM)",
-            ));
+        for a in &self.aliases {
+            check_guest_name(&format!("alias of endpoint `{}`", self.name), a)?;
         }
         let host = self.host.trim();
         if host != self.host {
@@ -437,7 +475,8 @@ impl NetworkEndpoint {
 }
 
 /// Checks the endpoint list of a VM: each endpoint, at most
-/// [`MAX_NETWORK_ENDPOINTS`], names unique (case-insensitive), virtual
+/// [`MAX_NETWORK_ENDPOINTS`], names and aliases unique together
+/// (case-insensitive; no alias in filtered Internet mode), virtual
 /// `address:port` unique; the endpoint allowlist mode needs at least one.
 pub fn validate_network(
     mode: NetworkProfile,
@@ -464,8 +503,21 @@ pub fn validate_network(
                     .into(),
             ));
         }
-        if !names.insert(e.key()) {
-            return Err(invalid(format!("endpoint name `{}` repeated", e.name)));
+        if mode == NetworkProfile::FilteredInternet && !e.aliases.is_empty() {
+            return Err(invalid(
+                "filtered Internet needs exact DNS names: endpoint aliases are not allowed".into(),
+            ));
+        }
+        for (i, n) in e.guest_names().enumerate() {
+            if !names.insert(n) {
+                return Err(invalid(match i.checked_sub(1) {
+                    None => format!("endpoint name `{}` repeated", e.name),
+                    Some(a) => format!(
+                        "alias `{}` of endpoint `{}` repeated (names and aliases must be unique in the VM, without regard to case)",
+                        e.aliases[a], e.name
+                    ),
+                }));
+            }
         }
         if !addrs.insert((e.virtual_ip, e.port)) {
             return Err(invalid(format!(

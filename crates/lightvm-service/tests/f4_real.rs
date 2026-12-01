@@ -1001,12 +1001,14 @@ fn e2e_real_qemu_network_endpoints() {
                 host: "localhost".into(),
                 port: sql_port,
                 virtual_ip: std::net::Ipv4Addr::new(10, 0, 2, 100),
+                aliases: Vec::new(),
             },
             lightvm_proto::NetworkEndpoint {
                 name: "wcf".into(),
                 host: "127.0.0.1".into(),
                 port: wcf_port,
                 virtual_ip: std::net::Ipv4Addr::new(10, 0, 2, 101),
+                aliases: Vec::new(),
             },
         ];
         let vm = match ok(&mut u, Request::CreateVm { config: vmc }).await {

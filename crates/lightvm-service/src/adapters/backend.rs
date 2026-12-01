@@ -1341,6 +1341,8 @@ impl QemuVmBackend {
         if let Some(mut n) = self.nets.remove(&vm_id) {
             let r = n.stop(vm_id);
             self.net_records.extend(r);
+            // One summary of what the allowlist refused during the run.
+            self.net_records.extend(n.summary_record(vm_id));
         }
         if let Some(task) = self.boot_keys.remove(&vm_id) {
             task.abort();
@@ -1417,7 +1419,9 @@ impl QemuVmBackend {
             ));
         }
         r.recent.push(now);
-        let applied = self.nets.remove(&vm_id).and_then(|mut n| {
+        // The stopped network stays until the new one replaces it: what it
+        // refused carries over, and a failed reboot still reports it.
+        let applied = self.nets.get_mut(&vm_id).and_then(|n| {
             let records = n.stop(vm_id);
             self.net_records.extend(records);
             n.applied.clone()
@@ -1495,9 +1499,13 @@ impl QemuVmBackend {
         let tools = self.tools.get(&vm_id);
         let (net, records) = super::network::setup(&r.vm, r.spec.run_id, run.net_socket(), tools);
         self.net_records.extend(records);
+        let before = self.nets.remove(&vm_id);
         if let Some(mut n) = net {
             if let Some(a) = &applied {
                 n.set_allowed(a);
+            }
+            if let Some(b) = before {
+                n.refused_before = b.refused_before;
             }
             self.nets.insert(vm_id, n);
         }
@@ -2235,6 +2243,10 @@ impl BackendPort for QemuVmBackend {
         self.run(vm, run).ok()?;
         self.tools.get(&vm).map(|t| t.control.generation())
     }
+    fn tools_clock(&self, vm: VmId, run: RunId) -> Option<lightvm_proto::ToolsClockStatus> {
+        self.run(vm, run).ok()?;
+        self.tools.get(&vm)?.control.clock_status()
+    }
     fn tools_reset(&mut self, vm: VmId, run: RunId) -> Result<(), PublicError> {
         self.run(vm, run)?;
         self.tools
@@ -2311,6 +2323,17 @@ impl BackendPort for QemuVmBackend {
             out.extend(n.take(*vm_id));
         }
         out
+    }
+
+    fn network_refused(
+        &self,
+        vm_id: VmId,
+        run_id: RunId,
+    ) -> Option<lightvm_proto::NetworkRefusedSummary> {
+        self.nets
+            .get(&vm_id)
+            .filter(|n| n.run_id == run_id)
+            .and_then(super::network::NetRun::refused)
     }
 
     fn display_socket(&self, vm_id: VmId, run_id: RunId) -> Option<PathBuf> {

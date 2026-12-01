@@ -485,6 +485,21 @@
         }
       ]
     },
+    "NetTransport": {
+      "description": "Transport of a refused attempt.",
+      "oneOf": [
+        {
+          "description": "TCP connection attempt (SYN).",
+          "type": "string",
+          "const": "tcp"
+        },
+        {
+          "description": "UDP datagram.",
+          "type": "string",
+          "const": "udp"
+        }
+      ]
+    },
     "NetworkAudit": {
       "description": "Network details of a `network_*` audit event (ADR-0033). Addresses and\ncounts only: never data carried by the connection.",
       "type": "object",
@@ -535,6 +550,17 @@
             "null"
           ]
         },
+        "refused": {
+          "description": "Refused attempts of the run, for `network_refused_summary`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NetworkRefusedSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "target": {
           "description": "Host address the connection was opened to (or the endpoint\nresolved to).",
           "type": [
@@ -543,6 +569,70 @@
           ]
         }
       }
+    },
+    "NetworkRefusedSummary": {
+      "description": "What the endpoint allowlist refused during a run (ADR-0033): proof that\nnothing reached a destination that was not approved. Destinations,\nnames and counts only, never content. Bounded: at most\n[`MAX_REFUSED_DESTINATIONS`] destinations and [`MAX_REFUSED_DNS_NAMES`]\nnames, the rest counted in `other_*`.",
+      "type": "object",
+      "properties": {
+        "attempts": {
+          "description": "Refused TCP connection attempts and dropped UDP datagrams (IPv4) in\ntotal, listed or not.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "destinations": {
+          "description": "Distinct refused destinations, in order of first attempt.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RefusedDestination"
+          }
+        },
+        "dns_names": {
+          "description": "Distinct names refused by the DNS, in order of first query.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RefusedDnsName"
+          }
+        },
+        "dns_queries": {
+          "description": "DNS queries answered \"no such name\" (unknown name, or an endpoint\nnot allowed at that moment), listed or not.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ipv6_dropped": {
+          "description": "IPv6 frames dropped (no IPv6 destination is reachable).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "other_attempts": {
+          "description": "Attempts to destinations beyond [`MAX_REFUSED_DESTINATIONS`].",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "other_dns_queries": {
+          "description": "Refused queries for names beyond [`MAX_REFUSED_DNS_NAMES`].",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "other_dropped": {
+          "description": "Other frames dropped (other protocols, ARP for other addresses,\nframes for other hosts).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "attempts",
+        "dns_queries"
+      ]
     },
     "OperationId": {
       "description": "OperationId: version 7 UUID, lowercase with hyphens.",
@@ -622,6 +712,85 @@
         "max_screenshots",
         "max_screenshot_bytes",
         "max_queued_operations"
+      ]
+    },
+    "RefusedDestination": {
+      "description": "A destination the guest tried and the allowlist refused.",
+      "type": "object",
+      "properties": {
+        "count": {
+          "description": "Attempts.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "first_at": {
+          "description": "First attempt.",
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "ip": {
+          "description": "IPv4 address.",
+          "type": "string",
+          "format": "ipv4"
+        },
+        "last_at": {
+          "description": "Last attempt.",
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "port": {
+          "description": "Port.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "reason": {
+          "description": "Why: `not_an_endpoint` (no endpoint there), `not_allowed` (an\nendpoint not allowed at that moment), `connection_limit`.",
+          "type": "string"
+        },
+        "transport": {
+          "description": "Transport.",
+          "$ref": "#/$defs/NetTransport"
+        }
+      },
+      "required": [
+        "ip",
+        "port",
+        "transport",
+        "reason",
+        "count",
+        "first_at",
+        "last_at"
+      ]
+    },
+    "RefusedDnsName": {
+      "description": "A name the guest asked for and the DNS of the allowlist refused.",
+      "type": "object",
+      "properties": {
+        "count": {
+          "description": "Queries.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "first_at": {
+          "description": "First query.",
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "last_at": {
+          "description": "Last query.",
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "name": {
+          "description": "Name as asked (lower case, with the suffix the guest added, if any).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "count",
+        "first_at",
+        "last_at"
       ]
     },
     "ReportBaseline": {

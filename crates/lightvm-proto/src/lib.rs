@@ -36,15 +36,20 @@ mod tools;
 mod tools_wire;
 
 pub use tools::{
-    TOOL_MAX_EXEC_TIMEOUT_MS, ToolCall, ToolGrant, ToolReply, ToolShare, ToolUiAction, ToolUiNode,
-    ToolsConfig, valid_tool_name,
+    TOOL_CLOCK_THRESHOLD_MS, TOOL_MAX_EXEC_TIMEOUT_MS, TOOL_MAX_TYPE_TEXT_BYTES,
+    TOOL_MAX_TYPE_TEXT_CHARS, ToolCall, ToolGrant, ToolReply, ToolShare, ToolUiAction, ToolUiNode,
+    ToolsClockStatus, ToolsConfig, valid_tool_name, validate_type_text,
 };
 pub use tools_wire::{
     TOOL_MAX_CHUNK_BYTES, TOOL_MAX_FILE_BYTES, ToolFileEntry, ToolFileReply, ToolFileRequest,
     ToolRelativePath,
 };
 
-pub use audit::{AuditAction, AuditEvent, AuditOutcome, NetworkAudit, ToolAudit};
+pub use audit::{
+    AuditAction, AuditEvent, AuditOutcome, MAX_REFUSED_DESTINATIONS, MAX_REFUSED_DNS_NAMES,
+    NetTransport, NetworkAudit, NetworkRefusedSummary, RefusedDestination, RefusedDnsName,
+    ToolAudit,
+};
 pub use error::{ErrorCode, ProtocolError, ProtocolErrorCode, PublicError, ReplyError};
 pub use ids::{
     BaselineId, GrantId, IdParseError, MediaId, OperationId, RunId, SessionId, SnapshotId,
@@ -58,11 +63,12 @@ pub use model::{
     BaselineOrigin, BaselineRecord, DetectedGuest, DiskController, DisplayAdapter, DisplayGeometry,
     FIRST_ENDPOINT_IP, FileIdentity, Firmware, GuestArch, GuestOs, HostCapacity, ImageFormat,
     ImportSource, ImportedHardware, LAST_ENDPOINT_IP, MAX_CORES_PER_SOCKET, MAX_DATA_MEDIA_BYTES,
-    MAX_ENDPOINT_NAME_CHARS, MAX_INSTALL_MEDIA_BYTES, MAX_MEMORY_MARGIN_MIB, MAX_NETWORK_ENDPOINTS,
-    MAX_STORAGE_BUDGET_GIB, MIN_CPU_MAX_PERCENT, MIN_MEMORY_MARGIN_MIB, MediaEntry, MediaKind,
-    MediaLocation, MediaRecord, NetworkEndpoint, NetworkProfile, OperationKind, OperationRecord,
-    OperationStatus, ResourceLimits, ResourceTemplate, RunEndReason, RunRecord, Screenshot,
-    VmConfig, VmLimits, VmRecord, next_endpoint_ip, validate_network,
+    MAX_ENDPOINT_ALIASES, MAX_ENDPOINT_NAME_CHARS, MAX_INSTALL_MEDIA_BYTES, MAX_MEMORY_MARGIN_MIB,
+    MAX_NETWORK_ENDPOINTS, MAX_STORAGE_BUDGET_GIB, MIN_CPU_MAX_PERCENT, MIN_MEMORY_MARGIN_MIB,
+    MediaEntry, MediaKind, MediaLocation, MediaRecord, NetworkEndpoint, NetworkProfile,
+    OperationKind, OperationRecord, OperationStatus, ResourceLimits, ResourceTemplate,
+    RunEndReason, RunRecord, Screenshot, VmConfig, VmLimits, VmRecord, next_endpoint_ip,
+    validate_network,
 };
 pub use request::{Actor, Admission, Caller, VmAction, VmRequest};
 pub use session::{

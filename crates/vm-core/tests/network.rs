@@ -26,6 +26,7 @@ fn endpoint(name: &str, port: u16, last: u8) -> NetworkEndpoint {
         host: "127.0.0.1".into(),
         port,
         virtual_ip: Ipv4Addr::new(10, 0, 2, last),
+        aliases: Vec::new(),
     }
 }
 

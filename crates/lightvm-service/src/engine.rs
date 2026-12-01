@@ -1186,6 +1186,10 @@ pub trait BackendPort: VmBackend + Send + 'static {
     fn tools_generation(&self, _vm: VmId, _run: RunId) -> Option<u64> {
         None
     }
+    /// Latest guest clock check of the run (Tools clock sync), if any.
+    fn tools_clock(&self, _vm: VmId, _run: RunId) -> Option<lightvm_proto::ToolsClockStatus> {
+        None
+    }
     /// Closes both guest Tools channels of the run; the guest reconnects.
     fn tools_reset(&mut self, _vm: VmId, _run: RunId) -> Result<(), PublicError> {
         Err(PublicError::unsupported(
@@ -1225,6 +1229,15 @@ pub trait BackendPort: VmBackend + Send + 'static {
     /// connections that ended, refused attempts).
     fn take_network_records(&mut self) -> Vec<NetworkRecord> {
         Vec::new()
+    }
+    /// ADR-0033: what the allowlist of the run refused so far (bounded
+    /// summary); `None` when the run has no allowlist network.
+    fn network_refused(
+        &self,
+        _vm_id: VmId,
+        _run_id: RunId,
+    ) -> Option<lightvm_proto::NetworkRefusedSummary> {
+        None
     }
     /// Display socket of the run (QEMU `vnc.sock`), if the backend has one.
     fn display_socket(&self, _vm_id: VmId, _run_id: RunId) -> Option<PathBuf> {
@@ -1358,6 +1371,7 @@ fn summary(s: VmStatus, disk_used_bytes: Option<u64>, mut baselines: VmBaselines
         snapshots: VmSnapshots::default(),
         start: None,
         vcpu_halt: None,
+        network_refused: None,
     }
 }
 
@@ -1419,6 +1433,8 @@ where
     tool_execs: BTreeMap<(VmId, Option<SessionId>), (RunId, u64)>,
     tool_transfers: crate::tool_transfers::TransferRegistry,
     tool_transfer_idle: std::time::Duration,
+    /// Runs whose failed guest clock sync is already audited (once per run).
+    tool_clock_audited: BTreeSet<(VmId, RunId)>,
 }
 
 /// A network event of a run (ADR-0033), audited by the engine and recorded
@@ -1544,6 +1560,7 @@ where
             tool_execs: BTreeMap::new(),
             tool_transfers: Default::default(),
             tool_transfer_idle: crate::tool_transfers::TRANSFER_IDLE,
+            tool_clock_audited: BTreeSet::new(),
             agent_storage: BTreeMap::new(),
         };
         let _ = e.state_changes();
@@ -1713,6 +1730,9 @@ where
         out.last_run_id = last_run;
         out.start = start;
         out.vcpu_halt = vcpu_halt;
+        out.network_refused = out
+            .run_id
+            .and_then(|run| self.backend.network_refused(out.vm_id, run));
         out
     }
 
@@ -1998,6 +2018,7 @@ where
                 name: e.name.clone(),
                 virtual_ip: e.virtual_ip,
                 port: e.port,
+                aliases: e.aliases.clone(),
             })
             .collect()
     }
@@ -2052,6 +2073,12 @@ where
                 },
             network_endpoints,
             tool_shares,
+            tools_clock: st
+                .run_id
+                .and_then(|run| self.backend.tools_clock(st.vm_id, run)),
+            network_refused: st
+                .run_id
+                .and_then(|run| self.backend.network_refused(st.vm_id, run)),
         }
     }
 
@@ -2340,6 +2367,12 @@ fn tool_audit(call: &lightvm_proto::ToolCall, detail: &mut lightvm_proto::ToolAu
             detail.reason = Some("tools_reset".into());
             return;
         }
+        // Length only, never the text.
+        ToolCall::TypeText { text } => {
+            detail.reason = Some("type_text".into());
+            detail.bytes = Some(text.len() as u64);
+            return;
+        }
         _ => return,
     };
     let (share, path, op) = match request {
@@ -2550,6 +2583,41 @@ where
     /// Idle time after which an open guest upload is cancelled (tests).
     pub fn set_tools_transfer_idle(&mut self, idle: std::time::Duration) {
         self.tool_transfer_idle = idle;
+    }
+
+    /// The first failed guest clock sync of a run is audited once (the
+    /// periodic retries are not); it never affects the run.
+    fn audit_tools_clock(&mut self, runs: &[(VmId, Option<RunId>)]) {
+        self.tool_clock_audited
+            .retain(|(vm, run)| runs.iter().any(|(v, r)| v == vm && *r == Some(*run)));
+        for (vm, run) in runs {
+            let Some(run) = *run else { continue };
+            if self.tool_clock_audited.contains(&(*vm, run)) {
+                continue;
+            }
+            let Some(code) = self
+                .backend
+                .tools_clock(*vm, run)
+                .and_then(|status| status.error)
+                // A connection lost mid-check is retried on the next one.
+                .filter(|code| code != lightvm_tools::control::TOOLS_DISCONNECTED)
+            else {
+                continue;
+            };
+            self.tool_clock_audited.insert((*vm, run));
+            self.core.record_tools(
+                Actor::System,
+                *vm,
+                run,
+                AuditAction::ToolsCall,
+                AuditOutcome::Failed,
+                lightvm_proto::ToolAudit {
+                    feature: "clock_sync".into(),
+                    reason: Some(code),
+                    ..Default::default()
+                },
+            );
+        }
     }
 
     /// `tools_reset`: any granted Tools capability allows it.
@@ -4041,6 +4109,7 @@ where
                         .is_some_and(|s| s.state == SessionState::Active)
                 })
         });
+        self.audit_tools_clock(&runs);
         records
     }
 

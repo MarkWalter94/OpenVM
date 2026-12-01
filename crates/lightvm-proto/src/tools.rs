@@ -45,6 +45,13 @@ pub enum ToolCall {
     File {
         request: crate::ToolFileRequest,
     },
+    /// Type Unicode text into the focused guest control, independently of
+    /// the guest keyboard layout (Windows: `SendInput` with
+    /// `KEYEVENTF_UNICODE`). `\n`, `\r\n` and `\r` press Enter, `\t`
+    /// presses Tab. Needs ui.act and input ownership.
+    TypeText {
+        text: String,
+    },
     /// Host-side: cancel one inbox upload of this caller (`transfer`) or all
     /// of them (no `transfer`). The guest drops the partial file and frees
     /// its slot. Needs files.transfer.
@@ -60,6 +67,43 @@ pub enum ToolCall {
 
 /// Longest guest command runtime accepted by `exec_start` (1 hour).
 pub const TOOL_MAX_EXEC_TIMEOUT_MS: u32 = 3_600_000;
+/// Longest text of one `type_text` call, in characters (Unicode scalar
+/// values; a character outside the BMP is one character, two UTF-16 units).
+pub const TOOL_MAX_TYPE_TEXT_CHARS: usize = 4096;
+/// Longest text of one `type_text` call, in UTF-8 bytes.
+pub const TOOL_MAX_TYPE_TEXT_BYTES: usize = 16 * 1024;
+/// Smallest guest clock drift corrected by the clock sync, in milliseconds.
+pub const TOOL_CLOCK_THRESHOLD_MS: u32 = 2000;
+
+/// Text of a `type_text` call within bounds: 1..=[`TOOL_MAX_TYPE_TEXT_CHARS`]
+/// characters and [`TOOL_MAX_TYPE_TEXT_BYTES`] bytes, no control
+/// characters other than `\n`, `\r` and `\t`. The message names the limit.
+pub fn validate_type_text(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("type_text text is empty".into());
+    }
+    if text.len() > TOOL_MAX_TYPE_TEXT_BYTES {
+        return Err(format!(
+            "type_text text {} bytes above maximum {TOOL_MAX_TYPE_TEXT_BYTES}",
+            text.len()
+        ));
+    }
+    let chars = text.chars().count();
+    if chars > TOOL_MAX_TYPE_TEXT_CHARS {
+        return Err(format!(
+            "type_text text {chars} characters above maximum {TOOL_MAX_TYPE_TEXT_CHARS}"
+        ));
+    }
+    if let Some(i) = text
+        .chars()
+        .position(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(format!(
+            "type_text text has a control character at position {i} (only \\n, \\r and \\t are allowed)"
+        ));
+    }
+    Ok(())
+}
 
 impl ToolCall {
     /// `true` for operations served by the host alone, never sent to the guest.
@@ -77,7 +121,7 @@ impl ToolCall {
                 Capability::GuestExec
             }
             Self::UiTree { .. } => Capability::UiInspect,
-            Self::UiInvoke { .. } => Capability::UiAct,
+            Self::UiInvoke { .. } | Self::TypeText { .. } => Capability::UiAct,
             Self::File { .. } | Self::FileAbort { .. } => Capability::FilesTransfer,
             // Nominal: the supervisor accepts any granted Tools capability.
             Self::ToolsReset => Capability::FilesTransfer,
@@ -150,9 +194,19 @@ pub enum ToolReply {
     Aborted {
         transfers: u32,
     },
+    /// Guest result of the supervisor clock sync (never an agent call):
+    /// guest clock minus host UTC time before any correction, whether the
+    /// guest set its clock and, when a needed correction failed, why
+    /// (`clock_denied`: no right to set the clock).
+    Clock {
+        drift_ms: i64,
+        set: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ToolsConfig {
     #[serde(default)]
@@ -171,6 +225,59 @@ pub struct ToolsConfig {
     pub guest_exec: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub usb_devices: BTreeSet<String>,
+    /// Keep the guest clock on the host UTC time: the supervisor sends it
+    /// after each Tools connection and every 10 minutes; the guest sets its
+    /// clock when it is more than 2 s off. On by default; turn it off to
+    /// test software with a guest date of its own. Host-initiated, not an
+    /// agent capability.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub clock_sync: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_yes(v: &bool) -> bool {
+    *v
+}
+
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            shares: Vec::new(),
+            clipboard: false,
+            files_transfer: false,
+            ui_inspect: false,
+            ui_act: false,
+            guest_exec: false,
+            usb_devices: BTreeSet::new(),
+            clock_sync: true,
+        }
+    }
+}
+
+/// Last guest clock check of a run (ADR-0031): the supervisor sends the
+/// host UTC time after each authenticated Tools connection and every
+/// 10 minutes; the guest sets its clock when it is more than 2 s off.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ToolsClockStatus {
+    /// When the host sent its time.
+    pub checked_at: crate::UtcTimestamp,
+    /// Guest clock minus host UTC time before any correction, in
+    /// milliseconds (positive: the guest is ahead). Absent when the guest
+    /// did not report it. Still reported when the guest may not set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_ms: Option<i64>,
+    /// The guest set its clock to the host time.
+    pub corrected: bool,
+    /// Why the check failed: `clock_denied` (the guest Tools lack the right
+    /// to set the clock), `unsupported` (older guest Tools), `tools_timeout`
+    /// or another guest code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -348,12 +455,17 @@ impl ToolReply {
             }
             Self::File { reply } | Self::ClipboardImage { reply } => reply.validate(),
             Self::Error { code }
-                if code.is_empty()
-                    || code.len() > 64
-                    || !code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') =>
+            | Self::Clock {
+                code: Some(code), ..
+            } if code.is_empty()
+                || code.len() > 64
+                || !code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') =>
             {
                 Err(invalid_reply("invalid guest error"))
             }
+            Self::Clock {
+                set: true, code, ..
+            } if code.is_some() => Err(invalid_reply("invalid clock reply")),
             _ => Ok(()),
         }
     }
@@ -374,7 +486,12 @@ impl ToolReply {
                 Self::Exec { job: got, .. },
             ) => job == got,
             (ToolCall::ClipboardRead, Self::Clipboard { .. }) => true,
-            (ToolCall::ClipboardWrite { .. } | ToolCall::UiInvoke { .. }, Self::Ok) => true,
+            (
+                ToolCall::ClipboardWrite { .. }
+                | ToolCall::UiInvoke { .. }
+                | ToolCall::TypeText { .. },
+                Self::Ok,
+            ) => true,
             (
                 ToolCall::UiTree {
                     max_depth,
@@ -468,6 +585,16 @@ impl std::fmt::Debug for ToolReply {
             Self::Aborted { transfers } => f
                 .debug_struct("Aborted")
                 .field("transfers", transfers)
+                .finish(),
+            Self::Clock {
+                drift_ms,
+                set,
+                code,
+            } => f
+                .debug_struct("Clock")
+                .field("drift_ms", drift_ms)
+                .field("set", set)
+                .field("code", code)
                 .finish(),
         }
     }

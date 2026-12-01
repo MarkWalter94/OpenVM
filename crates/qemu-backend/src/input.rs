@@ -187,9 +187,62 @@ const QKEYCODES: &[&str] = &[
     "f24",
 ];
 
-/// `true` if the qcode belongs to the backend allowlist.
+/// Key names clients commonly use instead of the QEMU qcode, each mapped to
+/// an allowlisted qcode. No alias is itself a qcode.
+const QCODE_ALIASES: &[(&str, &str)] = &[
+    ("period", "dot"),
+    ("full_stop", "dot"),
+    ("enter", "ret"),
+    ("return", "ret"),
+    ("escape", "esc"),
+    ("space", "spc"),
+    ("control", "ctrl"),
+    ("del", "delete"),
+    ("ins", "insert"),
+    ("page_up", "pgup"),
+    ("pageup", "pgup"),
+    ("page_down", "pgdn"),
+    ("pagedown", "pgdn"),
+    ("backquote", "grave_accent"),
+    ("grave", "grave_accent"),
+    ("quote", "apostrophe"),
+    ("win", "meta_l"),
+    ("super", "meta_l"),
+];
+
+/// `true` if the qcode belongs to the backend allowlist (exact name; see
+/// [`canonical_events`] for aliases).
 pub fn is_supported_qcode(qcode: &QCode) -> bool {
     QKEYCODES.contains(&qcode.as_str())
+}
+
+/// Allowlisted qcode named by `name`: the qcode itself or a common alias
+/// (`period` -> `dot`, `enter` -> `ret`, ...).
+pub fn canonical_qcode(name: &str) -> Option<&'static str> {
+    QKEYCODES.iter().copied().find(|q| *q == name).or_else(|| {
+        QCODE_ALIASES
+            .iter()
+            .find(|(alias, _)| *alias == name)
+            .map(|(_, q)| *q)
+    })
+}
+
+/// Events with key aliases replaced by their qcode, so validation, the
+/// pressed-key register and QMP see one name per key. Unknown names are
+/// left unchanged for [`validate_events`] to refuse.
+pub fn canonical_events(events: &[InputEvent]) -> Vec<InputEvent> {
+    events
+        .iter()
+        .map(|e| match e {
+            InputEvent::Key(KeyAction { qcode, down }) if !is_supported_qcode(qcode) => {
+                match canonical_qcode(qcode.as_str()).and_then(|q| QCode::parse(q).ok()) {
+                    Some(qcode) => InputEvent::Key(KeyAction { qcode, down: *down }),
+                    None => e.clone(),
+                }
+            }
+            _ => e.clone(),
+        })
+        .collect()
 }
 
 /// All qcodes allowed by the backend.
@@ -224,7 +277,11 @@ pub fn validate_events(geometry: DisplayGeometry, events: &[InputEvent]) -> Resu
                 if !is_supported_qcode(&k.qcode) {
                     return Err(BackendError::invalid(
                         "qcode",
-                        format!("key `{}` not allowed", k.qcode),
+                        format!(
+                            "key `{}` not allowed: use QEMU qcode names such as `dot`, \
+                             `comma`, `slash`, `minus`, `ret`, `spc`, `esc`, `a`-`z`, `0`-`9`",
+                            k.qcode
+                        ),
                     ));
                 }
             }
@@ -346,6 +403,27 @@ mod tests {
         for q in supported_qcodes() {
             assert!(QCode::parse(q).is_ok(), "{q} outside the proto grammar");
         }
+    }
+
+    #[test]
+    fn aliases_map_to_allowlisted_qcodes() {
+        for (alias, q) in QCODE_ALIASES {
+            assert!(!QKEYCODES.contains(alias), "{alias} is a qcode");
+            assert!(QKEYCODES.contains(q), "{q} not allowlisted");
+            assert!(QCode::parse(*alias).is_ok());
+        }
+        assert_eq!(canonical_qcode("period"), Some("dot"));
+        assert_eq!(canonical_qcode("dot"), Some("dot"));
+        assert_eq!(canonical_qcode("power"), None);
+        let g = DisplayGeometry::new(10, 5).unwrap();
+        let events = canonical_events(&[key("period", true), key("period", false)]);
+        assert_eq!(events, [key("dot", true), key("dot", false)]);
+        assert!(validate_events(g, &events).is_ok());
+        // Unknown names stay as given and are refused, naming real qcodes.
+        let events = canonical_events(&[key("power", true)]);
+        assert_eq!(events, [key("power", true)]);
+        let err = validate_events(g, &events).unwrap_err().to_string();
+        assert!(err.contains("`power`") && err.contains("`dot`"), "{err}");
     }
 
     #[test]

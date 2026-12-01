@@ -146,6 +146,7 @@ async fn product_scenario(
         host: name.into(),
         port: 443,
         virtual_ip: std::net::Ipv4Addr::new(10, 0, 2, last),
+        aliases: Vec::new(),
     })
     .collect();
     vmc.tools.enabled = true;

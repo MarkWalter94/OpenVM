@@ -201,7 +201,7 @@ fn network_mode_and_endpoints() {
     h.get_by_role_and_label(Role::Button, "Add endpoint")
         .click();
     h.run();
-    assert_eq!(h.query_all_by_role(Role::TextInput).count(), 3);
+    assert_eq!(h.query_all_by_role(Role::TextInput).count(), 4);
     assert!(!enabled(&h, "Save settings"), "empty endpoint");
     type_into(&mut h, "Name of endpoint 1", "sql.lan");
     h.run();
@@ -221,6 +221,16 @@ fn network_mode_and_endpoints() {
         )
     );
     h.get_by_label("guest 10.0.2.100");
+    assert!(enabled(&h, "Save settings"));
+    assert!(h.state().m.config.endpoints[0].aliases.is_empty());
+    // Aliases: other names of the same endpoint, separated by commas.
+    type_into(&mut h, "Aliases of endpoint 1", "PC-MORTALI, sqlalias");
+    h.run();
+    h.run();
+    assert_eq!(
+        h.state().m.config.endpoints[0].aliases,
+        ["PC-MORTALI", "sqlalias"]
+    );
     assert!(enabled(&h, "Save settings"));
     // A wildcard name is refused.
     type_into(&mut h, "Name of endpoint 1", "*");

@@ -396,6 +396,62 @@ static void flush_guest(JOut *out){
     jtext(out,"{\"result\":\"ok\"}");
 }
 
+/* Unicode text for the focused control, independent of the keyboard layout.
+   Sent in batches with a short pause so slow applications keep up; the host
+   waits 5 s for 4096 characters at most. */
+#define TYPE_BATCH 64u
+#define TYPE_PAUSE_MS 8
+static void type_text(JOut *out,JDoc *doc,int command){
+    char *text=alloc(16385);WCHAR *units=alloc(16385*sizeof(WCHAR));TypeEvent *plan=alloc(TYPE_MAX_EVENTS*sizeof(TypeEvent));INPUT *inputs=alloc(TYPE_BATCH*sizeof(INPUT));
+    unsigned count=0,sent=0,i;const char *code="type_limit";
+    if(!text||!units||!plan||!inputs||!jstring(doc,jget(doc,command,"text"),text,16385)||!wide(text,units,16385))goto done;
+    count=type_events(units,wlength(units),plan,TYPE_MAX_EVENTS);
+    if(!count)goto done;
+    code="window_unavailable";if(!GetForegroundWindow())goto done;
+    /* SendInput fails for a window of higher integrity (UIPI) or a secure
+       desktop (lock screen, UAC prompt); part of the text may be typed. */
+    code="input_blocked";
+    while(sent<count){unsigned n=count-sent<TYPE_BATCH?count-sent:TYPE_BATCH;
+        for(i=0;i<n;++i){INPUT *in=&inputs[i];memset(in,0,sizeof(*in));in->type=INPUT_KEYBOARD;in->ki.wVk=plan[sent+i].vk;in->ki.wScan=plan[sent+i].unit;in->ki.dwFlags=plan[sent+i].flags;}
+        if(SendInput(n,inputs,sizeof(INPUT))!=n)goto done;
+        sent+=n;if(sent<count)Sleep(TYPE_PAUSE_MS);
+    }
+    code=NULL;
+done:release(text,16385);release(units,16385*sizeof(WCHAR));release(plan,TYPE_MAX_EVENTS*sizeof(TypeEvent));release(inputs,TYPE_BATCH*sizeof(INPUT));
+    if(code)error_reply(out,code);else jtext(out,"{\"result\":\"ok\"}");
+}
+
+/* SetSystemTime needs SeSystemtimePrivilege enabled on the token. A filtered
+   UAC token (Vista and later) or a standard user does not hold it. */
+static int clock_privilege(void){
+    HANDLE token;TOKEN_PRIVILEGES privileges;int ok=0;
+    if(!OpenProcessToken(GetCurrentProcess(),TOKEN_ADJUST_PRIVILEGES|TOKEN_QUERY,&token))return 0;
+    privileges.PrivilegeCount=1;privileges.Privileges[0].Attributes=SE_PRIVILEGE_ENABLED;
+    if(LookupPrivilegeValueW(NULL,L"SeSystemtimePrivilege",&privileges.Privileges[0].Luid)
+        &&AdjustTokenPrivileges(token,FALSE,&privileges,0,NULL,NULL)&&GetLastError()==ERROR_SUCCESS)ok=1;
+    CloseHandle(token);return ok;
+}
+/* Host UTC time from the supervisor; the clock is set only beyond the
+   threshold. The reply always carries the drift measured before. */
+static void clock_set(JOut *out,JDoc *doc,int command){
+    FILETIME ft;SYSTEMTIME st;uint64_t now,target;int64_t host=(int64_t)jnumber(doc,jget(doc,command,"unix_ms"),0),drift;
+    uint32_t threshold=(uint32_t)jnumber(doc,jget(doc,command,"threshold_ms"),2000);const char *code=NULL;int set=0;
+    if(!clock_plausible(host)||threshold<1000||threshold>3600000){error_reply(out,"clock_invalid");return;}
+    GetSystemTimeAsFileTime(&ft);now=((uint64_t)ft.dwHighDateTime<<32)|ft.dwLowDateTime;
+    drift=clock_unix_ms(now)-host;
+    if(clock_needs_set(drift,threshold)){
+        target=clock_filetime(host);ft.dwLowDateTime=(DWORD)target;ft.dwHighDateTime=(DWORD)(target>>32);
+        if(!FileTimeToSystemTime(&ft,&st))code="clock_invalid";
+        else if(!clock_privilege()||!SetSystemTime(&st))code="clock_denied";
+        else set=1;
+    }
+    jtext(out,"{\"result\":\"clock\",\"drift_ms\":");
+    if(drift<0){jtext(out,"-");juint(out,(uint64_t)0-(uint64_t)drift);}else juint(out,(uint64_t)drift);
+    jtext(out,set?",\"set\":true":",\"set\":false");
+    if(code){jtext(out,",\"code\":");jquote(out,code);}
+    jtext(out,"}");
+}
+
 static DWORD WINAPI control_thread(void *unused){
     Channel c;unsigned i;DWORD delay=0;(void)unused;if(!channel_init(&c))return 1;
     InitializeCriticalSection(&execution.lock);
@@ -417,6 +473,8 @@ static DWORD WINAPI control_thread(void *unused){
             else if(jequal(&c.doc,op,"ui_invoke"))ui_invoke(&out,&c.doc,command);
             else if(jequal(&c.doc,op,"file")){jtext(&out,"{\"result\":\"file\",\"reply\":");guest_file(&out,&c.doc,jget(&c.doc,command,"request"));jtext(&out,"}");}
             else if(jequal(&c.doc,op,"flush"))flush_guest(&out);
+            else if(jequal(&c.doc,op,"type_text"))type_text(&out,&c.doc,command);
+            else if(jequal(&c.doc,op,"clock_set"))clock_set(&out,&c.doc,command);
             else error_reply(&out,"unsupported");
             if(!out.ok){out.length=reply_start;out.ok=1;error_reply(&out,"reply_limit");tree_clear();}
             jtext(&out,"}");if(!frame_send(&c,&out))break;

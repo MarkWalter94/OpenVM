@@ -194,6 +194,73 @@ pub fn vcpu_halt(v: &VmSummary) -> Option<VcpuHalt> {
     v.vcpu_halt.filter(|_| v.state == VmState::Running)
 }
 
+/// One line on what the endpoint allowlist of a running VM refused
+/// (ADR-0033): `Network allowlist: 3 refused attempts to 1 destination, 0
+/// refused DNS queries`. `None` when the run has no allowlist network.
+pub fn network_refused_text(v: &VmSummary) -> Option<String> {
+    v.network_refused
+        .as_ref()
+        .filter(|_| v.state == VmState::Running)
+        .map(|s| format!("Network allowlist: {}", s.text()))
+}
+
+/// Details of the refusals, shown on hover: destinations and DNS names
+/// with their counts, most frequent first, at most 10 of each.
+pub fn network_refused_details(s: &lightvm_proto::NetworkRefusedSummary) -> String {
+    const SHOWN: usize = 10;
+    let mut lines = Vec::new();
+    if s.destinations.is_empty() {
+        lines.push("No destination refused.".to_owned());
+    } else {
+        let mut d: Vec<_> = s.destinations.iter().collect();
+        d.sort_by_key(|x| std::cmp::Reverse(x.count));
+        lines.push("Refused destinations:".to_owned());
+        for x in d.iter().take(SHOWN) {
+            let transport = match x.transport {
+                lightvm_proto::NetTransport::Tcp => "TCP",
+                lightvm_proto::NetTransport::Udp => "UDP",
+            };
+            lines.push(format!(
+                "  {}:{} {transport} \u{00d7}{} ({})",
+                x.ip,
+                x.port,
+                x.count,
+                x.reason.replace('_', " ")
+            ));
+        }
+        let more = d.len().saturating_sub(SHOWN);
+        if more > 0 || s.other_attempts > 0 {
+            lines.push(format!(
+                "  \u{2026} {more} more destinations listed, {} attempts to destinations not listed",
+                s.other_attempts
+            ));
+        }
+    }
+    if !s.dns_names.is_empty() {
+        let mut n: Vec<_> = s.dns_names.iter().collect();
+        n.sort_by_key(|x| std::cmp::Reverse(x.count));
+        lines.push("Names not resolved:".to_owned());
+        for x in n.iter().take(SHOWN) {
+            lines.push(format!("  {} \u{00d7}{}", x.name, x.count));
+        }
+        let more = n.len().saturating_sub(SHOWN);
+        if more > 0 || s.other_dns_queries > 0 {
+            lines.push(format!(
+                "  \u{2026} {more} more names listed, {} queries for names not listed",
+                s.other_dns_queries
+            ));
+        }
+    }
+    if s.ipv6_dropped > 0 {
+        lines.push(format!("IPv6 frames dropped: {}", s.ipv6_dropped));
+    }
+    lines.push(
+        "Destinations and counts only, never content. Complete list in the audit at the end of the run."
+            .to_owned(),
+    );
+    lines.join("\n")
+}
+
 /// Short label of a [`VcpuHalt`] (pill and console notice title).
 pub const VCPU_HALT_LABEL: &str = "Stopped on a virtual CPU error";
 
@@ -481,6 +548,20 @@ fn vm_row(
         });
         ui.add_space(4.0);
     }
+    if let (Some(text), Some(s)) = (network_refused_text(v), v.network_refused.as_ref()) {
+        let r = ui
+            .add(
+                egui::Label::new(egui::RichText::new(text).small().color(p.text_weak))
+                    .sense(egui::Sense::hover())
+                    .wrap(),
+            )
+            .on_hover_text(network_refused_details(s));
+        theme::accessible_name(
+            &r,
+            WidgetType::Label,
+            &format!("Network refusals of {name}"),
+        );
+    }
     if install_media_pending(v) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -666,5 +747,32 @@ mod tests {
         assert_eq!(format_mib(2048), "2 GiB");
         assert_eq!(format_mib(1536), "1.5 GiB");
         assert_eq!(format_mib(512), "512 MiB");
+    }
+
+    #[test]
+    fn network_refusals_line_and_details() {
+        use lightvm_proto::{NetTransport, NetworkRefusedSummary, RefusedDestination};
+        let at = lightvm_proto::UtcTimestamp::from_unix_millis(0).unwrap();
+        let dest = |port: u16, count: u64| RefusedDestination {
+            ip: std::net::Ipv4Addr::new(10, 0, 2, 50),
+            port,
+            transport: NetTransport::Tcp,
+            reason: "not_an_endpoint".into(),
+            count,
+            first_at: at,
+            last_at: at,
+        };
+        let s = NetworkRefusedSummary {
+            attempts: 5,
+            destinations: vec![dest(139, 1), dest(445, 4)],
+            ..NetworkRefusedSummary::default()
+        };
+        let d = network_refused_details(&s);
+        let lines: Vec<&str> = d.lines().collect();
+        assert_eq!(lines[1], "  10.0.2.50:445 TCP \u{00d7}4 (not an endpoint)");
+        assert_eq!(lines[2], "  10.0.2.50:139 TCP \u{00d7}1 (not an endpoint)");
+        assert!(!d.contains("Names not resolved"));
+        let empty = network_refused_details(&NetworkRefusedSummary::default());
+        assert!(empty.starts_with("No destination refused."), "{empty}");
     }
 }

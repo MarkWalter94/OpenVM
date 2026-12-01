@@ -156,6 +156,21 @@ pub struct ToolsResetParams {
     pub run_id: RunId,
 }
 
+/// `vm_guest_type_text`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GuestTypeTextParams {
+    /// VM identifier from `vm_list`.
+    pub vm_id: String,
+    /// Current run from `vm_status`.
+    pub run_id: RunId,
+    /// Unicode text for the focused guest control: 1-4096 characters (at
+    /// most 16384 UTF-8 bytes); `\n` (or `\r\n`) presses Enter, `\t` Tab;
+    /// no other control characters.
+    #[schemars(length(min = 1, max = 4096))]
+    pub text: String,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GuestExecJobParams {
@@ -477,6 +492,18 @@ pub struct VmOut {
     /// (Z: downwards, not below G:; expected mapping, not verified).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shares: Option<Vec<ShareOut>>,
+    /// Last guest clock check by LightVM Tools in this run: `drift_ms` is
+    /// the guest clock minus the host UTC time before any correction
+    /// (subtract it from guest log times to compare them with host times),
+    /// `corrected` whether the guest clock was set, `error` why not (e.g.
+    /// `clock_denied`: the guest Tools may not set the clock).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_clock: Option<lightvm_proto::ToolsClockStatus>,
+    /// What the network allowlist refused so far in this run: refused
+    /// destinations and DNS names with counts (bounded; destinations
+    /// only, never content). Absent without an allowlist network.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_refused: Option<lightvm_proto::NetworkRefusedSummary>,
 }
 
 /// A configured Tools share as seen by this session.
@@ -504,6 +531,9 @@ pub struct EndpointOut {
     pub address: String,
     /// TCP port.
     pub port: u16,
+    /// Other names of the same endpoint inside the guest.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 /// `vm_list`.
@@ -809,14 +839,14 @@ pub fn catalogue() -> Vec<ToolDef> {
         def::<TypeParams, TypeOut>(
             "vm_keyboard_type",
             "vm.keyboard.type",
-            "Type text in the VM with the US keyboard layout (the guest must use the US layout): printable ASCII, \\n for Enter and \\t for Tab, up to 1024 characters per call; other characters are refused before anything is typed. The text is not recorded (only its length and SHA-256). Needs vm.input and input control.",
+            "Type text in the VM with the US keyboard layout (the guest must use the US layout): printable ASCII, \\n for Enter and \\t for Tab, up to 1024 characters per call; other characters are refused before anything is typed. The text is not recorded (only its length and SHA-256). Needs vm.input and input control. For a non-US guest layout, accented letters or other alphabets, prefer vm_guest_type_text when guest Tools are connected.",
             false,
             false,
         ),
         def::<PressParams, InputOut>(
             "vm_keyboard_press",
             "vm.keyboard.press",
-            "Press a key or chord, e.g. ret, esc, tab, backspace, up, f5, ctrl+alt+t, ctrl+c, alt+f4 (QEMU key names; repeat up to 20). Needs vm.input and input control.",
+            "Press a key or chord, e.g. ret, esc, tab, backspace, up, f5, ctrl+alt+t, ctrl+c, alt+f4, shift+end (QEMU key names: dot, comma, slash, minus; aliases such as enter, escape, space, period are accepted; repeat up to 20). Needs vm.input and input control. Shortcuts are the application's: Ctrl+A does not select all in a classic VB6 TextBox (use home then shift+end).",
             false,
             false,
         ),
@@ -908,6 +938,13 @@ pub fn catalogue() -> Vec<ToolDef> {
             "vm_guest_files_abort",
             "vm.guest.files.abort",
             "Cancel an open inbox upload of this session (transfer) or all of them: the guest deletes the partial file and frees its slot. Requires files.transfer. Result: reply.transfers = uploads cancelled.",
+            false,
+            true,
+        ),
+        def::<GuestTypeTextParams, GuestToolsOut>(
+            "vm_guest_type_text",
+            "vm.guest.type_text",
+            "Type Unicode text into the focused control of the guest through installed LightVM Tools, bypassing the guest keyboard layout (any layout, accented letters, other alphabets). 1-4096 characters; \\n presses Enter, \\t Tab. Requires ui.act and input control. Prefer it over vm_keyboard_type when Tools are connected and the guest layout is not US or the text is not plain ASCII; use vm_keyboard_type/vm_keyboard_press for key combinations and when Tools are absent. Text reaches whatever has the focus; non-Unicode (ANSI) applications such as VB6 show characters outside their code page as '?'. Only the length is recorded.",
             false,
             true,
         ),

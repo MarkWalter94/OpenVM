@@ -309,12 +309,14 @@ fn network_endpoints_are_granted_only_when_ticked() {
             host: "sqlserver.corp.example".into(),
             port: 1433,
             virtual_ip: std::net::Ipv4Addr::new(10, 0, 2, 100),
+            aliases: Vec::new(),
         },
         lightvm_proto::NetworkEndpoint {
             name: "wcf".into(),
             host: "127.0.0.1".into(),
             port: 8733,
             virtual_ip: std::net::Ipv4Addr::new(10, 0, 2, 101),
+            aliases: Vec::new(),
         },
     ];
     let (a1, hs) = app(s);
@@ -350,6 +352,7 @@ fn network_endpoints_are_granted_only_when_ticked() {
         host: "127.0.0.1".into(),
         port: 1433,
         virtual_ip: std::net::Ipv4Addr::new(10, 0, 2, 100),
+        aliases: Vec::new(),
     }];
     let (a2, _hs) = app(s);
     let mut h = harness(a2);

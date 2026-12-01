@@ -230,6 +230,13 @@
       "description": "A granted network endpoint as the agent sees it: what to use inside the\nguest (never the host side).",
       "type": "object",
       "properties": {
+        "aliases": {
+          "description": "Other DNS names of the same endpoint inside the guest. Additive\nfield: absent when empty.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "name": {
           "description": "DNS name inside the guest.",
           "type": "string"
@@ -318,6 +325,17 @@
             "$ref": "#/$defs/AgentEndpointView"
           }
         },
+        "network_refused": {
+          "description": "What the endpoint allowlist refused so far in the current run\n(ADR-0033): destinations and DNS names with counts, bounded. Absent\nwhen the run has no allowlist network. Additive field.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NetworkRefusedSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "run_id": {
           "description": "Current run.",
           "anyOf": [
@@ -339,6 +357,17 @@
           "items": {
             "$ref": "#/$defs/AgentShareView"
           }
+        },
+        "tools_clock": {
+          "description": "Last guest clock check of the current run by LightVM Tools (absent\nbefore the first one, without Tools, or with the clock sync off).\nAdditive field: older clients ignore it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolsClockStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "vm_id": {
           "description": "VM.",
@@ -1455,6 +1484,21 @@
         "approved_at"
       ]
     },
+    "NetTransport": {
+      "description": "Transport of a refused attempt.",
+      "oneOf": [
+        {
+          "description": "TCP connection attempt (SYN).",
+          "type": "string",
+          "const": "tcp"
+        },
+        {
+          "description": "UDP datagram.",
+          "type": "string",
+          "const": "udp"
+        }
+      ]
+    },
     "NetworkAudit": {
       "description": "Network details of a `network_*` audit event (ADR-0033). Addresses and\ncounts only: never data carried by the connection.",
       "type": "object",
@@ -1505,6 +1549,17 @@
             "null"
           ]
         },
+        "refused": {
+          "description": "Refused attempts of the run, for `network_refused_summary`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NetworkRefusedSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "target": {
           "description": "Host address the connection was opened to (or the endpoint\nresolved to).",
           "type": [
@@ -1518,6 +1573,13 @@
       "description": "An endpoint of the allowlist (ADR-0033), approved by the user in the VM\nsettings: inside the guest `name` (DNS) or `virtual_ip`, port `port`;\non the host side the TCP service `host:port`. Only TCP is carried.",
       "type": "object",
       "properties": {
+        "aliases": {
+          "description": "Other names the guest may use for the same endpoint (for example the\nhost computer's name `PC-NAME` or a SQL client alias), at most\n[`MAX_ENDPOINT_ALIASES`]; same syntax as `name`, each one also\nresolves as `alias.lightvm.internal`. Aliases only resolve: the\nendpoint is allowed, granted and audited by `name`. Absent when\nempty.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "host": {
           "description": "Host name or IP address of the real service, resolved by the\nsupervisor when the run starts (the address used is recorded).",
           "type": "string"
@@ -1570,6 +1632,70 @@
           "type": "string",
           "const": "filtered_internet"
         }
+      ]
+    },
+    "NetworkRefusedSummary": {
+      "description": "What the endpoint allowlist refused during a run (ADR-0033): proof that\nnothing reached a destination that was not approved. Destinations,\nnames and counts only, never content. Bounded: at most\n[`MAX_REFUSED_DESTINATIONS`] destinations and [`MAX_REFUSED_DNS_NAMES`]\nnames, the rest counted in `other_*`.",
+      "type": "object",
+      "properties": {
+        "attempts": {
+          "description": "Refused TCP connection attempts and dropped UDP datagrams (IPv4) in\ntotal, listed or not.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "destinations": {
+          "description": "Distinct refused destinations, in order of first attempt.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RefusedDestination"
+          }
+        },
+        "dns_names": {
+          "description": "Distinct names refused by the DNS, in order of first query.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RefusedDnsName"
+          }
+        },
+        "dns_queries": {
+          "description": "DNS queries answered \"no such name\" (unknown name, or an endpoint\nnot allowed at that moment), listed or not.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ipv6_dropped": {
+          "description": "IPv6 frames dropped (no IPv6 destination is reachable).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "other_attempts": {
+          "description": "Attempts to destinations beyond [`MAX_REFUSED_DESTINATIONS`].",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "other_dns_queries": {
+          "description": "Refused queries for names beyond [`MAX_REFUSED_DNS_NAMES`].",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "other_dropped": {
+          "description": "Other frames dropped (other protocols, ARP for other addresses,\nframes for other hosts).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "attempts",
+        "dns_queries"
       ]
     },
     "NotImported": {
@@ -2043,6 +2169,85 @@
         "max_screenshots",
         "max_screenshot_bytes",
         "max_queued_operations"
+      ]
+    },
+    "RefusedDestination": {
+      "description": "A destination the guest tried and the allowlist refused.",
+      "type": "object",
+      "properties": {
+        "count": {
+          "description": "Attempts.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "first_at": {
+          "description": "First attempt.",
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "ip": {
+          "description": "IPv4 address.",
+          "type": "string",
+          "format": "ipv4"
+        },
+        "last_at": {
+          "description": "Last attempt.",
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "port": {
+          "description": "Port.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "reason": {
+          "description": "Why: `not_an_endpoint` (no endpoint there), `not_allowed` (an\nendpoint not allowed at that moment), `connection_limit`.",
+          "type": "string"
+        },
+        "transport": {
+          "description": "Transport.",
+          "$ref": "#/$defs/NetTransport"
+        }
+      },
+      "required": [
+        "ip",
+        "port",
+        "transport",
+        "reason",
+        "count",
+        "first_at",
+        "last_at"
+      ]
+    },
+    "RefusedDnsName": {
+      "description": "A name the guest asked for and the DNS of the allowlist refused.",
+      "type": "object",
+      "properties": {
+        "count": {
+          "description": "Queries.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "first_at": {
+          "description": "First query.",
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "last_at": {
+          "description": "Last query.",
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "name": {
+          "description": "Name as asked (lower case, with the suffix the guest added, if any).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "count",
+        "first_at",
+        "last_at"
       ]
     },
     "ReplyError": {
@@ -5980,6 +6185,35 @@
             "result",
             "transfers"
           ]
+        },
+        {
+          "description": "Guest result of the supervisor clock sync (never an agent call):\nguest clock minus host UTC time before any correction, whether the\nguest set its clock and, when a needed correction failed, why\n(`clock_denied`: no right to set the clock).",
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "drift_ms": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "result": {
+              "type": "string",
+              "const": "clock"
+            },
+            "set": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "result",
+            "drift_ms",
+            "set"
+          ]
         }
       ]
     },
@@ -6062,12 +6296,50 @@
         "rect"
       ]
     },
+    "ToolsClockStatus": {
+      "description": "Last guest clock check of a run (ADR-0031): the supervisor sends the\nhost UTC time after each authenticated Tools connection and every\n10 minutes; the guest sets its clock when it is more than 2 s off.",
+      "type": "object",
+      "properties": {
+        "checked_at": {
+          "description": "When the host sent its time.",
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "corrected": {
+          "description": "The guest set its clock to the host time.",
+          "type": "boolean"
+        },
+        "drift_ms": {
+          "description": "Guest clock minus host UTC time before any correction, in\nmilliseconds (positive: the guest is ahead). Absent when the guest\ndid not report it. Still reported when the guest may not set it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "error": {
+          "description": "Why the check failed: `clock_denied` (the guest Tools lack the right\nto set the clock), `unsupported` (older guest Tools), `tools_timeout`\nor another guest code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "checked_at",
+        "corrected"
+      ]
+    },
     "ToolsConfig": {
       "type": "object",
       "properties": {
         "clipboard": {
           "type": "boolean",
           "default": false
+        },
+        "clock_sync": {
+          "description": "Keep the guest clock on the host UTC time: the supervisor sends it\nafter each Tools connection and every 10 minutes; the guest sets its\nclock when it is more than 2 s off. On by default; turn it off to\ntest software with a guest date of its own. Host-initiated, not an\nagent capability.",
+          "type": "boolean"
         },
         "enabled": {
           "type": "boolean",
@@ -6520,6 +6792,17 @@
         "name": {
           "description": "Displayed name.",
           "$ref": "#/$defs/VmName"
+        },
+        "network_refused": {
+          "description": "What the endpoint allowlist refused so far in the current run\n(ADR-0033): destinations and DNS names with counts, bounded. Present\nwhile the VM runs with the endpoint allowlist or filtered Internet.\nAdditive field: older clients ignore it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NetworkRefusedSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "run_id": {
           "description": "Current run: present only while a process exists.",

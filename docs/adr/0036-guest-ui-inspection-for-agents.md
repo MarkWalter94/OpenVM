@@ -13,6 +13,7 @@ The MCP tools drive the guest visually (`vm.screenshot`, mouse, keyboard): a cli
 - **UI inspection through LightVM Tools** (ADR-0031): new session capability `ui.inspect` and MCP tool `vm.ui.tree` returning the accessibility tree of the foreground window (or of a window chosen by title/process): control type, name, automation id, value, enabled/focused state, bounding rectangle in framebuffer coordinates; bounded depth and size, text sanitized like other guest output. Windows: UI Automation (WPF, WinForms, Win32); Linux: AT-SPI where available. Optional `ui.act` capability and `vm.ui.invoke` (invoke, set value, select) on an element of the last tree, checked by the supervisor like input (input ownership, rate limits, audit). Screen coordinates from the tree let text-only models use the existing mouse tools too.
 - **Real clients**: the F5 exit criterion (two real clients) is executed with Claude Code and with a multimodal open-weight model through an MCP-capable client (for example a Qwen-VL model behind an OpenAI-compatible endpoint), versions recorded; a text-only model is verified with `vm.ui.tree` instead of screenshots.
 - Guest data in the tree is untrusted (section 7.4 "Policy" row): it never changes authorizations.
+- Implementation note (`R6-13`): `ui.act` also covers the Tools call `type_text` (MCP `vm_guest_type_text`): Unicode text, at most 4096 characters, typed into the focused guest control without the guest keyboard layout; same checks as `vm.ui.invoke` (input ownership, input quota, audit with the length only).
 
 ## Required evidence
 

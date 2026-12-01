@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::policy::{Feature, Gate, Permit, Secret};
 use crate::protocol::{self, FileRequest, Hello, invalid};
 
+pub use lightvm_proto::ToolsClockStatus as ClockStatus;
+
 /// Deadline of one guest RPC.
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(3);
 /// Deadline of one file or clipboard-image RPC (64 KiB chunks on a slow
@@ -36,6 +38,9 @@ pub const MAX_EXEC_COMMAND: usize = 8192;
 /// Stable message of [`io::ErrorKind::NotConnected`]: the guest Tools
 /// connection is missing, or closed while the call was pending.
 pub const TOOLS_DISCONNECTED: &str = "tools_disconnected";
+/// Period of the guest clock sync while one connection stays up (the first
+/// check follows each authenticated connection at once).
+pub const CLOCK_SYNC_PERIOD: Duration = Duration::from_secs(600);
 
 fn disconnected() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, TOOLS_DISCONNECTED)
@@ -89,7 +94,18 @@ pub enum Command {
     File {
         request: FileRequest,
     },
+    /// Unicode text for the focused guest control (layout-independent).
+    TypeText {
+        text: String,
+    },
     Flush,
+    /// Supervisor maintenance, never an agent call: host UTC time in Unix
+    /// milliseconds; the guest sets its clock when the drift exceeds
+    /// `threshold_ms` and replies with the drift measured before.
+    ClockSet {
+        unix_ms: i64,
+        threshold_ms: u32,
+    },
 }
 
 pub use lightvm_proto::{ToolReply as Reply, ToolUiAction as UiAction, ToolUiNode as UiNode};
@@ -100,7 +116,7 @@ impl Command {
         permit: &Permit,
         operation: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<T> {
-        if matches!(self, Self::Flush) {
+        if matches!(self, Self::Flush | Self::ClockSet { .. }) {
             permit.with_run(operation)
         } else {
             permit.with(self.feature(), None, operation)
@@ -115,9 +131,10 @@ impl Command {
                 Feature::GuestExec
             }
             Self::UiTree { .. } => Feature::UiInspect,
-            Self::UiInvoke { .. } => Feature::UiAct,
+            Self::UiInvoke { .. } | Self::TypeText { .. } => Feature::UiAct,
             Self::File { .. } => Feature::FilesTransfer,
-            Self::Flush => Feature::FilesTransfer,
+            // Nominal: admitted on the run alone (`Permit::with_run`).
+            Self::Flush | Self::ClockSet { .. } => Feature::FilesTransfer,
         }
     }
     /// Deadline of one call: steps that move or flush up to 64 KiB (begin,
@@ -127,7 +144,10 @@ impl Command {
             Self::File {
                 request: FileRequest::List { .. } | FileRequest::Cancel { .. },
             } => RPC_TIMEOUT,
-            Self::File { .. } | Self::ClipboardImage { .. } => FILE_RPC_TIMEOUT,
+            // Typing is paced in the guest so the target application keeps up.
+            Self::File { .. } | Self::ClipboardImage { .. } | Self::TypeText { .. } => {
+                FILE_RPC_TIMEOUT
+            }
             _ => RPC_TIMEOUT,
         }
     }
@@ -199,6 +219,7 @@ impl Command {
             }
             Self::File { request } => request.validate_guest(),
             Self::ClipboardImage { request } => request.validate_clipboard_image(),
+            Self::TypeText { text } => lightvm_proto::validate_type_text(text).or_else(bad),
             _ => Ok(()),
         }
     }
@@ -241,6 +262,7 @@ impl TryFrom<lightvm_proto::ToolCall> for Command {
                 value,
             },
             lightvm_proto::ToolCall::File { request } => Self::File { request },
+            lightvm_proto::ToolCall::TypeText { text } => Self::TypeText { text },
             lightvm_proto::ToolCall::FileAbort { .. } | lightvm_proto::ToolCall::ToolsReset => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -285,6 +307,12 @@ struct Incoming {
 
 #[derive(Debug, Default)]
 struct State {
+    /// Request identifiers (also guest job and tree identifiers): shared by
+    /// caller requests and the clock sync of the worker.
+    sequence: AtomicU64,
+    /// Clock sync on (`ToolsConfig::clock_sync`).
+    clock_sync: AtomicBool,
+    clock: Mutex<Option<ClockStatus>>,
     epoch: AtomicU64,
     /// Incremented under `incoming` by every authenticated connection.
     generation: AtomicU64,
@@ -326,7 +354,6 @@ pub struct ControlServer {
     address: SocketAddr,
     close: Close,
     gate: Gate,
-    sequence: AtomicU64,
     queue: mpsc::SyncSender<Pending>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -375,8 +402,72 @@ fn accept_loop(listener: TcpListener, state: Arc<State>, secret: Secret, vm: Str
     }
 }
 
+/// One clock check on the connection being served: the host UTC time is
+/// taken right before the request is written. `Err` means the connection
+/// is unusable (as for a failed call); a permission refusal (revoked or
+/// expired run) skips the check without touching the connection.
+fn clock_exchange<F: Fn() -> bool + Copy>(
+    stream: &mut TcpStream,
+    state: &State,
+    permit: &Permit,
+    cancelled: F,
+) -> io::Result<()> {
+    let id = state.sequence.fetch_add(1, Ordering::SeqCst);
+    let checked_at = lightvm_proto::UtcTimestamp::now();
+    let command = Command::ClockSet {
+        unix_ms: checked_at.as_unix_millis(),
+        threshold_ms: lightvm_proto::TOOL_CLOCK_THRESHOLD_MS,
+    };
+    let result = command.admitted(permit, || {
+        let mut wire = crate::wire_io::Wire::new(stream, Instant::now() + RPC_TIMEOUT, cancelled);
+        protocol::write(
+            &mut wire,
+            &Request {
+                id,
+                command: command.clone(),
+            },
+        )
+        .map_err(connection_error)?;
+        let response: Response = protocol::read(&mut wire)
+            .map_err(connection_error)?
+            .ok_or_else(disconnected)?;
+        if response.id != id {
+            return Err(invalid("wrong reply id"));
+        }
+        response.reply.validate()?;
+        match response.reply {
+            Reply::Clock { .. } | Reply::Error { .. } => Ok(response.reply),
+            _ => Err(invalid("invalid clock reply")),
+        }
+    });
+    let (drift_ms, corrected, error) = match &result {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+        Ok(Reply::Clock {
+            drift_ms,
+            set,
+            code,
+        }) => (Some(*drift_ms), *set, code.clone()),
+        Ok(Reply::Error { code }) => (None, false, Some(code.clone())),
+        Ok(_) => (None, false, Some("invalid_reply".to_owned())),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            (None, false, Some("tools_timeout".to_owned()))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotConnected => {
+            (None, false, Some(TOOLS_DISCONNECTED.to_owned()))
+        }
+        Err(_) => (None, false, Some("invalid_reply".to_owned())),
+    };
+    *lock(&state.clock) = Some(ClockStatus {
+        checked_at,
+        drift_ms,
+        corrected,
+        error,
+    });
+    result.map(drop)
+}
+
 /// Serves one connection at a time; queued calls never outlive it.
-fn serve_loop(state: Arc<State>, rx: mpsc::Receiver<Pending>) {
+fn serve_loop(state: Arc<State>, gate: Gate, rx: mpsc::Receiver<Pending>) {
     while !state.stopped.load(Ordering::SeqCst) {
         let taken = {
             let mut incoming = lock(&state.incoming);
@@ -403,7 +494,15 @@ fn serve_loop(state: Arc<State>, rx: mpsc::Receiver<Pending>) {
                 state.connected.store(true, Ordering::SeqCst);
             }
         }
+        // First clock check right after the connection authenticated.
+        let mut next_clock = Instant::now();
         while !cancelled() && state.connected.load(Ordering::SeqCst) {
+            if state.clock_sync.load(Ordering::SeqCst) && Instant::now() >= next_clock {
+                next_clock = Instant::now() + CLOCK_SYNC_PERIOD;
+                if clock_exchange(&mut stream, &state, &gate.permit(), cancelled).is_err() {
+                    break;
+                }
+            }
             let p = match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(p) => p,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -443,14 +542,18 @@ fn serve_loop(state: Arc<State>, rx: mpsc::Receiver<Pending>) {
                 }
                 drop_unusable_entries(&p.request.command, &mut response.reply);
                 response.reply.validate()?;
-                if matches!(p.request.command, Command::Flush) {
-                    if !matches!(response.reply, Reply::Ok | Reply::Error { .. }) {
-                        return Err(invalid("invalid flush reply"));
+                match (&p.request.command, p.request.command.as_call()) {
+                    (_, Some(call)) => response.reply.validate_for(&call)?,
+                    (Command::ClockSet { .. }, None) => {
+                        if !matches!(response.reply, Reply::Clock { .. } | Reply::Error { .. }) {
+                            return Err(invalid("invalid clock reply"));
+                        }
                     }
-                } else {
-                    response.reply.validate_for(
-                        &p.request.command.as_call().expect("non-flush command"),
-                    )?;
+                    (_, None) => {
+                        if !matches!(response.reply, Reply::Ok | Reply::Error { .. }) {
+                            return Err(invalid("invalid flush reply"));
+                        }
+                    }
                 }
                 Ok(response.reply)
             });
@@ -492,9 +595,10 @@ impl ControlServer {
                 .name("lightvm-tools-accept".into())
                 .spawn(move || accept_loop(listener, state, secret, vm, run))?
         };
+        let worker_gate = gate.clone();
         let worker = match std::thread::Builder::new()
             .name("lightvm-tools-control".into())
-            .spawn(move || serve_loop(state, rx))
+            .spawn(move || serve_loop(state, worker_gate, rx))
         {
             Ok(w) => w,
             Err(e) => {
@@ -503,11 +607,11 @@ impl ControlServer {
                 return Err(e);
             }
         };
+        close.state.sequence.store(1, Ordering::SeqCst);
         Ok(Self {
             address,
             close,
             gate,
-            sequence: AtomicU64::new(1),
             queue: tx,
             workers: vec![acceptor, worker],
         })
@@ -520,6 +624,16 @@ impl ControlServer {
     }
     pub fn connected(&self) -> bool {
         self.close.state.connected.load(Ordering::SeqCst)
+    }
+    /// Turns the guest clock sync on or off: when on, the worker sends the
+    /// host UTC time after each authenticated connection and every
+    /// [`CLOCK_SYNC_PERIOD`] while it stays up.
+    pub fn set_clock_sync(&self, on: bool) {
+        self.close.state.clock_sync.store(on, Ordering::SeqCst);
+    }
+    /// Result of the latest clock check of this run, if any.
+    pub fn clock_status(&self) -> Option<ClockStatus> {
+        lock(&self.close.state.clock).clone()
     }
     /// Changes whenever a new guest connection authenticates. Guest-side
     /// state (transfer slots, jobs) of an older generation is gone.
@@ -537,7 +651,7 @@ impl ControlServer {
         let timeout = command.timeout();
         let (tx, rx) = mpsc::sync_channel(1);
         let request = Request {
-            id: self.sequence.fetch_add(1, Ordering::SeqCst),
+            id: self.close.state.sequence.fetch_add(1, Ordering::SeqCst),
             command,
         };
         self.queue
@@ -605,7 +719,9 @@ impl std::fmt::Debug for Command {
                 Self::ExecStart { .. } => "ExecStart(<redacted>)",
                 Self::ExecPoll { .. } => "ExecPoll",
                 Self::ExecCancel { .. } => "ExecCancel",
+                Self::TypeText { .. } => "TypeText(<redacted>)",
                 Self::Flush => "Flush",
+                Self::ClockSet { .. } => "ClockSet",
                 Self::File { .. } => unreachable!(),
                 Self::ClipboardImage { .. } => unreachable!(),
             }),
@@ -647,7 +763,8 @@ impl Command {
                 value,
             },
             Command::File { request } => T::File { request },
-            Command::Flush => return None,
+            Command::TypeText { text } => T::TypeText { text },
+            Command::Flush | Command::ClockSet { .. } => return None,
         })
     }
 }

@@ -1353,6 +1353,7 @@ impl Adapter {
                         name: e.name,
                         address: e.virtual_ip.to_string(),
                         port: e.port,
+                        aliases: e.aliases,
                     })
                     .collect()
             }),
@@ -1368,6 +1369,8 @@ impl Adapter {
                     })
                     .collect()
             }),
+            guest_clock: v.tools_clock,
+            network_refused: v.network_refused,
         }
     }
 
@@ -2098,6 +2101,16 @@ impl Adapter {
                 })
                 .await
             }
+            "vm_guest_type_text" => {
+                let p: tools::GuestTypeTextParams = parse(args)?;
+                lightvm_proto::validate_type_text(&p.text).map_err(|m| ToolError::invalid(&m))?;
+                self.guest_tools(GuestToolsParams {
+                    vm_id: p.vm_id,
+                    run_id: p.run_id,
+                    command: lightvm_proto::ToolCall::TypeText { text: p.text },
+                })
+                .await
+            }
             "vm_ui_invoke" => {
                 let p: UiInvokeParams = parse(args)?;
                 self.guest_tools(GuestToolsParams {
@@ -2334,6 +2347,7 @@ mod tests {
             "vm_guest_exec_cancel",
             "vm_guest_files_abort",
             "vm_guest_tools_reset",
+            "vm_guest_type_text",
         ] {
             assert!(names.contains(&n), "{n}");
         }

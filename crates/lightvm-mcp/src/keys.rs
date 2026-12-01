@@ -194,6 +194,9 @@ pub fn qcode_of(name: &str) -> Option<&'static str> {
         "arrowright" => "right",
         "arrowup" => "up",
         "arrowdown" => "down",
+        "period" | "full_stop" | "fullstop" => "dot",
+        "backquote" | "backtick" | "grave" => "grave_accent",
+        "quote" => "apostrophe",
         other => other,
     };
     if let Some(i) = LOWER.iter().position(|l| *l == alias) {
@@ -267,6 +270,8 @@ mod tests {
         assert_eq!(parse_chord("ctrl+alt+t").unwrap(), ["ctrl", "alt", "t"]);
         assert_eq!(parse_chord("Ctrl-Alt-T").unwrap(), ["ctrl", "alt", "t"]);
         assert_eq!(parse_chord("Enter").unwrap(), ["ret"]);
+        assert_eq!(parse_chord("period").unwrap(), ["dot"]);
+        assert_eq!(parse_chord("shift+End").unwrap(), ["shift", "end"]);
         assert!(parse_chord("ctrl+qmp_execute").is_err());
         assert!(parse_chord("").is_err());
         let ev = chord_events(&["ctrl", "c"]);

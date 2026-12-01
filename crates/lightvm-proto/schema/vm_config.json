@@ -299,6 +299,13 @@
       "description": "An endpoint of the allowlist (ADR-0033), approved by the user in the VM\nsettings: inside the guest `name` (DNS) or `virtual_ip`, port `port`;\non the host side the TCP service `host:port`. Only TCP is carried.",
       "type": "object",
       "properties": {
+        "aliases": {
+          "description": "Other names the guest may use for the same endpoint (for example the\nhost computer's name `PC-NAME` or a SQL client alias), at most\n[`MAX_ENDPOINT_ALIASES`]; same syntax as `name`, each one also\nresolves as `alias.lightvm.internal`. Aliases only resolve: the\nendpoint is allowed, granted and audited by `name`. Absent when\nempty.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "host": {
           "description": "Host name or IP address of the real service, resolved by the\nsupervisor when the run starts (the address used is recorded).",
           "type": "string"
@@ -380,6 +387,10 @@
         "clipboard": {
           "type": "boolean",
           "default": false
+        },
+        "clock_sync": {
+          "description": "Keep the guest clock on the host UTC time: the supervisor sends it\nafter each Tools connection and every 10 minutes; the guest sets its\nclock when it is more than 2 s off. On by default; turn it off to\ntest software with a guest date of its own. Host-initiated, not an\nagent capability.",
+          "type": "boolean"
         },
         "enabled": {
           "type": "boolean",

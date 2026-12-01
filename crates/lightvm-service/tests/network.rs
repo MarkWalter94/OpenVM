@@ -17,8 +17,9 @@ use lightvm_proto::ipc::{
 };
 use lightvm_proto::report::ReportEventBody;
 use lightvm_proto::{
-    AuditAction, AuditOutcome, Capability, CapabilitySet, ErrorCode, NetworkAudit, NetworkEndpoint,
-    NetworkProfile, OperationId, ReplyError, RunId, SessionId, TerminationCause, VmAction, VmId,
+    AuditAction, AuditOutcome, Capability, CapabilitySet, ErrorCode, NetTransport, NetworkAudit,
+    NetworkEndpoint, NetworkProfile, NetworkRefusedSummary, OperationId, RefusedDestination,
+    RefusedDnsName, ReplyError, RunId, SessionId, TerminationCause, UtcTimestamp, VmAction, VmId,
     VmRequest, VmState,
 };
 use lightvm_service::client::Client;
@@ -39,6 +40,7 @@ struct Svc {
     audit: MemoryAudit,
     allowed: NetAllowed,
     records: Arc<Mutex<Vec<NetworkRecord>>>,
+    refused: Arc<Mutex<Option<NetworkRefusedSummary>>>,
 }
 
 async fn start_svc(name: &str) -> Svc {
@@ -54,6 +56,7 @@ async fn start_svc_in(dir: &Path) -> Svc {
     };
     let allowed = backend.net_allowed.clone();
     let records = backend.net_records.clone();
+    let refused = backend.net_refused.clone();
     let audit = MemoryAudit::default();
     let engine = sample_engine(backend, audit.clone());
     let host = FakeHost {
@@ -71,6 +74,7 @@ async fn start_svc_in(dir: &Path) -> Svc {
         audit,
         allowed,
         records,
+        refused,
     }
 }
 
@@ -181,6 +185,7 @@ fn endpoint(name: &str, port: u16, last: u8) -> NetworkEndpoint {
         host: "127.0.0.1".into(),
         port,
         virtual_ip: Ipv4Addr::new(10, 0, 2, last),
+        aliases: Vec::new(),
     }
 }
 
@@ -192,10 +197,10 @@ async fn network_vm(ui: &mut Client, mode: NetworkProfile) -> VmId {
     };
     let mut config = sample_config("sample");
     config.network = mode;
-    config.endpoints = vec![
-        endpoint("sql.lan", 1433, 101),
-        endpoint("WcfHost", 8733, 102),
-    ];
+    let mut sql = endpoint("sql.lan", 1433, 101);
+    // Aliases only resolve: grants and the allowed set use the name.
+    sql.aliases = vec!["PC-MORTALI".into()];
+    config.endpoints = vec![sql, endpoint("WcfHost", 8733, 102)];
     match ok(
         ui,
         Request::UpdateVm {
@@ -402,6 +407,7 @@ async fn allowlist_follows_the_session_and_is_audited() {
                 name: "sql.lan".into(),
                 virtual_ip: Ipv4Addr::new(10, 0, 2, 101),
                 port: 1433,
+                aliases: vec!["PC-MORTALI".into()],
             }]
         ),
         other => panic!("{other:?}"),
@@ -606,4 +612,130 @@ async fn grants_are_checked_against_the_vm() {
     )
     .await;
     assert_ne!(e.code, ErrorCode::InvalidArgument, "{e:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_summary_in_vm_status_agent_view_and_audit() {
+    let svc = start_svc("net-refused").await;
+    let mut u = ui(&svc).await;
+    let vm = network_vm(&mut u, NetworkProfile::Endpoints).await;
+    ok(&mut u, Request::SetAgentAccess { enabled: true }).await;
+    let at = UtcTimestamp::from_unix_millis(1_700_000_000_000).unwrap();
+    let summary = NetworkRefusedSummary {
+        attempts: 3,
+        destinations: vec![RefusedDestination {
+            ip: Ipv4Addr::new(192, 168, 1, 10),
+            port: 445,
+            transport: NetTransport::Tcp,
+            reason: "not_an_endpoint".into(),
+            count: 3,
+            first_at: at,
+            last_at: at,
+        }],
+        dns_queries: 1,
+        dns_names: vec![RefusedDnsName {
+            name: "wpad.lightvm.internal".into(),
+            count: 1,
+            first_at: at,
+            last_at: at,
+        }],
+        ..NetworkRefusedSummary::default()
+    };
+    *svc.refused.lock().unwrap() = Some(summary.clone());
+    let status = |vms: ResponseBody| match vms {
+        ResponseBody::Vm { vm } => vm,
+        other => panic!("{other:?}"),
+    };
+    // Stopped: no run, no summary; the aliases are kept in the settings.
+    let v = status(ok(&mut u, Request::VmStatus { vm_id: vm }).await);
+    assert_eq!(v.network_refused, None);
+    assert_eq!(v.config.endpoints[0].aliases, ["PC-MORTALI"]);
+    ui_action(&mut u, vm, VmAction::Start, VmState::Running).await;
+    let v = status(ok(&mut u, Request::VmStatus { vm_id: vm }).await);
+    assert_eq!(v.network_refused.as_ref(), Some(&summary));
+    // The agent view carries it too, serialized as `network_refused` (what
+    // MCP `vm_status` returns).
+    let mut a = agent_client(&svc, &mut u).await;
+    let (auth, _) = request_and_approve(
+        &mut u,
+        &mut a,
+        approval(vm, &CAPS, &["sql.lan"]),
+        &["sql.lan"],
+    )
+    .await
+    .unwrap();
+    match agent_ok(&mut a, &auth, AgentCall::VmStatus { vm_id: vm }).await {
+        ResponseBody::AgentVm { vm } => {
+            assert_eq!(vm.network_refused.as_ref(), Some(&summary));
+            let j = serde_json::to_value(&vm).unwrap();
+            assert_eq!(j["network_refused"]["attempts"], 3);
+            assert_eq!(j["network_refused"]["destinations"][0]["port"], 445);
+        }
+        other => panic!("{other:?}"),
+    }
+    // The end-of-run summary record: audited with the session and in its
+    // report.
+    let run = wait_state(&mut u, vm, VmState::Running).await.unwrap();
+    svc.records.lock().unwrap().push(NetworkRecord {
+        vm_id: vm,
+        run_id: run,
+        action: AuditAction::NetworkRefusedSummary,
+        outcome: AuditOutcome::Succeeded,
+        detail: NetworkAudit {
+            reason: Some(summary.text()),
+            refused: Some(summary.clone()),
+            ..NetworkAudit::default()
+        },
+    });
+    let deadline = Instant::now() + T;
+    let e = loop {
+        let _ = ok(&mut u, Request::Ping).await;
+        if let Some(e) = svc
+            .audit
+            .events()
+            .into_iter()
+            .find(|e| e.action == AuditAction::NetworkRefusedSummary)
+        {
+            break e;
+        }
+        assert!(Instant::now() < deadline, "summary not audited");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(e.session_id, Some(auth.session_id));
+    let n = e.network.unwrap();
+    assert_eq!(
+        n.reason.as_deref(),
+        Some("3 refused attempts to 1 destination, 1 refused DNS query")
+    );
+    assert_eq!(n.refused, Some(summary));
+    match ok(
+        &mut u,
+        Request::GetSessionReportEvents {
+            session_id: auth.session_id,
+            offset: 0,
+            limit: 50,
+        },
+    )
+    .await
+    {
+        ResponseBody::SessionReportEvents { events, .. } => assert!(
+            events.iter().any(|e| matches!(
+                &e.body,
+                ReportEventBody::Network { action, .. } if action == "network_refused_summary"
+            )),
+            "{events:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    // Stopped again: nothing.
+    ok(
+        &mut u,
+        Request::RevokeSession {
+            session_id: auth.session_id,
+        },
+    )
+    .await;
+    ui_action(&mut u, vm, VmAction::Stop, VmState::Stopped).await;
+    let v = status(ok(&mut u, Request::VmStatus { vm_id: vm }).await);
+    assert_eq!(v.network_refused, None);
 }

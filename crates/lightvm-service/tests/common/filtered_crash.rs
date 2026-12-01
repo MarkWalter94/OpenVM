@@ -122,6 +122,7 @@ async fn scenario(fixture: &Path, executable: &Path, root: &Path) {
         host: "example.com".into(),
         port: 443,
         virtual_ip: std::net::Ipv4Addr::new(10, 0, 2, 101),
+        aliases: Vec::new(),
     }];
     vm.config.data_media = Some(seed.id);
     vm.config.tools.enabled = true;

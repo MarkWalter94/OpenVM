@@ -80,4 +80,42 @@ static int stage_name(const WCHAR *name){
     for(i=0;prefix[i];++i)if(name[i]!=prefix[i])return 0;
     return name[i]!=0;
 }
+
+/* type_text: at most 4096 characters from the host, so at most 8192 UTF-16
+   units and two key events per unit. */
+#define TYPE_MAX_UNITS 8192u
+#define TYPE_MAX_EVENTS (2u*TYPE_MAX_UNITS)
+typedef struct {WORD vk,unit;DWORD flags;} TypeEvent;
+/* Key events for UTF-16 text: "\r\n", "\r" and "\n" press Enter and "\t"
+   presses Tab (virtual keys); every other unit is a KEYEVENTF_UNICODE
+   press and release, a surrogate pair as two consecutive units. Returns the
+   number of events, or 0 for an empty or too long text, a lone surrogate,
+   another control character or a too small capacity. */
+static unsigned type_events(const WCHAR *text,size_t count,TypeEvent *out,unsigned capacity){
+    size_t i;unsigned n=0;
+    if(!count||count>TYPE_MAX_UNITS)return 0;
+    for(i=0;i<count;++i){
+        WCHAR c=text[i];WORD vk=0;
+        if(c==L'\r'||c==L'\n'){vk=VK_RETURN;if(c==L'\r'&&i+1<count&&text[i+1]==L'\n')++i;}
+        else if(c==L'\t')vk=VK_TAB;
+        else if(c<0x20||(c>=0x7F&&c<=0x9F))return 0;
+        else if(c>=0xD800&&c<=0xDBFF){if(i+1>=count||text[i+1]<0xDC00||text[i+1]>0xDFFF)return 0;}
+        else if(c>=0xDC00&&c<=0xDFFF){if(!i||text[i-1]<0xD800||text[i-1]>0xDBFF)return 0;}
+        if(n+2>capacity)return 0;
+        out[n].vk=vk;out[n].unit=vk?0:c;out[n].flags=vk?0:KEYEVENTF_UNICODE;
+        out[n+1]=out[n];out[n+1].flags|=KEYEVENTF_KEYUP;n+=2;
+    }
+    return n;
+}
+
+/* Clock sync: Unix milliseconds <-> FILETIME (100 ns since 1601). Host times
+   outside 2000-01-01..9999-12-31 are never applied. */
+#define CLOCK_EPOCH_MS 11644473600000LL
+#define CLOCK_MIN_MS 946684800000LL
+#define CLOCK_MAX_MS 253402300799000LL
+static int clock_plausible(int64_t unix_ms){return unix_ms>=CLOCK_MIN_MS&&unix_ms<=CLOCK_MAX_MS;}
+static int64_t clock_unix_ms(uint64_t filetime){return (int64_t)(filetime/10000u)-CLOCK_EPOCH_MS;}
+static uint64_t clock_filetime(int64_t unix_ms){return (uint64_t)(unix_ms+CLOCK_EPOCH_MS)*10000u;}
+/* Set only when the drift (guest minus host) exceeds the threshold. */
+static int clock_needs_set(int64_t drift,uint32_t threshold){return drift>(int64_t)threshold||drift<-(int64_t)threshold;}
 #endif

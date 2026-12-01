@@ -3,7 +3,7 @@
 //! limits (CPU cap, memory margin, storage budget) and the network (ADR-0033:
 //! mode and endpoint list). They can be changed only while the VM is stopped;
 //! the disk can only grow. Sliders without a value box and choice menus; the
-//! only text fields are those of the network endpoints (name, host, port). The limits are enforced by the
+//! only text fields are those of the network endpoints (name, host, port, aliases). The limits are enforced by the
 //! supervisor, the UI only proposes them.
 
 use lightvm_proto::{
@@ -43,6 +43,9 @@ pub struct VmEdit {
     /// Text of the port field of each endpoint (parsed into the
     /// configuration as the user types).
     pub ports: Vec<String>,
+    /// Text of the aliases field of each endpoint (names separated by
+    /// commas or spaces, parsed into the configuration as the user types).
+    pub aliases: Vec<String>,
 }
 
 impl VmEdit {
@@ -56,6 +59,11 @@ impl VmEdit {
                 .endpoints
                 .iter()
                 .map(|e| e.port.to_string())
+                .collect(),
+            aliases: config
+                .endpoints
+                .iter()
+                .map(|e| e.aliases.join(", "))
                 .collect(),
             config,
         }
@@ -251,13 +259,28 @@ pub fn network_error(c: &VmConfig) -> Option<String> {
         .map(|e| e.message)
 }
 
+/// Aliases typed in the settings: names separated by commas or spaces
+/// (checked by [`network_error`] like the endpoint names).
+pub fn parse_aliases(text: &str) -> Vec<String> {
+    text.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter(|a| !a.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Network group (ADR-0033): the mode, and the endpoints of the allowlist
 /// (name used inside the guest, host and TCP port of the real service; the
 /// virtual address is assigned here).
-fn network_ui(ui: &mut egui::Ui, c: &mut VmConfig, ports: &mut Vec<String>) {
+fn network_ui(
+    ui: &mut egui::Ui,
+    c: &mut VmConfig,
+    ports: &mut Vec<String>,
+    aliases: &mut Vec<String>,
+) {
     let p = theme::Palette::of(ui);
     group_caption(ui, "Network");
     ports.resize(c.endpoints.len(), String::new());
+    aliases.resize(c.endpoints.len(), String::new());
     theme::row(
         ui,
         "Mode",
@@ -352,6 +375,25 @@ fn network_ui(ui: &mut egui::Ui, c: &mut VmConfig, ports: &mut Vec<String>) {
                 &format!("Port of endpoint {}", i + 1),
             );
             e.port = ports[i].trim().parse().unwrap_or(0);
+            if filtered {
+                e.aliases.clear();
+            } else {
+                let a = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut aliases[i])
+                            .hint_text("also as, e.g. PC-NAME")
+                            .desired_width(130.0),
+                    )
+                    .on_hover_text(
+                        "Other names the guest may use for this endpoint (for example the host computer's name or a SQL alias), separated by commas; at most 8. They resolve to the same endpoint only.",
+                    );
+                theme::accessible_name(
+                    &a,
+                    WidgetType::TextEdit,
+                    &format!("Aliases of endpoint {}", i + 1),
+                );
+                e.aliases = parse_aliases(&aliases[i]);
+            }
             ui.label(
                 egui::RichText::new(format!("guest {}", e.virtual_ip))
                     .small()
@@ -371,6 +413,7 @@ fn network_ui(ui: &mut egui::Ui, c: &mut VmConfig, ports: &mut Vec<String>) {
     if let Some(i) = remove {
         c.endpoints.remove(i);
         ports.remove(i);
+        aliases.remove(i);
     }
     ui.horizontal(|ui| {
         let next = lightvm_proto::next_endpoint_ip(&c.endpoints);
@@ -385,8 +428,10 @@ fn network_ui(ui: &mut egui::Ui, c: &mut VmConfig, ports: &mut Vec<String>) {
                 host: String::new(),
                 port: 0,
                 virtual_ip: ip,
+                aliases: Vec::new(),
             });
             ports.push(String::new());
+            aliases.push(String::new());
         }
     });
     if let Some(e) = network_error(c) {
@@ -506,7 +551,7 @@ pub fn vm_settings_ui(
                 media,
             );
             theme::divider(ui);
-            network_ui(ui, c, &mut m.ports);
+            network_ui(ui, c, &mut m.ports, &mut m.aliases);
             theme::divider(ui);
             tools_ui(ui, &mut c.tools);
             theme::divider(ui);
@@ -630,6 +675,10 @@ fn tools_ui(ui: &mut egui::Ui, tools: &mut lightvm_proto::ToolsConfig) {
         if !tools.ui_inspect {
             tools.ui_act = false;
         }
+        ui.checkbox(
+            &mut tools.clock_sync,
+            "Keep the guest clock on the host time (turn off to test a guest date of its own)",
+        );
         ui.label("Shared host folders (read-only unless Write is ticked)");
         let mut remove = None;
         for (i, share) in tools.shares.iter_mut().enumerate() {
@@ -692,6 +741,33 @@ mod tests {
             limits: VmLimits::default(),
             imported: None,
         }
+    }
+
+    #[test]
+    fn aliases_typed_and_shown() {
+        assert_eq!(
+            parse_aliases(" PC-MORTALI, sqlalias;other  "),
+            ["PC-MORTALI", "sqlalias", "other"]
+        );
+        assert!(parse_aliases(" , ").is_empty());
+        let mut c = cfg();
+        c.endpoints.push(NetworkEndpoint {
+            name: "sql".into(),
+            host: "127.0.0.1".into(),
+            port: 14330,
+            virtual_ip: lightvm_proto::FIRST_ENDPOINT_IP,
+            aliases: vec!["PC-MORTALI".into(), "sqlalias".into()],
+        });
+        let m = VmEdit::new(VmId::new_v7(), 1, c);
+        assert_eq!(m.aliases, ["PC-MORTALI, sqlalias"]);
+        assert_eq!(parse_aliases(&m.aliases[0]), m.config.endpoints[0].aliases);
+        // Checked like the names: an alias equal to a name keeps Save off.
+        let mut c = m.config.clone();
+        c.network = NetworkProfile::Endpoints;
+        assert_eq!(network_error(&c), None);
+        c.endpoints[0].aliases.push("SQL".into());
+        let e = network_error(&c).unwrap();
+        assert!(e.contains("alias `SQL` of endpoint `sql` repeated"), "{e}");
     }
 
     #[test]

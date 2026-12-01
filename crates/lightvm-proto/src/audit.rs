@@ -132,6 +132,11 @@ pub enum AuditAction {
     /// ended, revocation, expiry, Emergency Stop): connections to endpoints
     /// no longer allowed were reset.
     NetworkPolicy,
+    /// Summary of what the endpoint allowlist refused during a run
+    /// (ADR-0033), recorded once when the run's network ends: refused
+    /// destinations with counts and refused DNS names, bounded
+    /// ([`NetworkAudit::refused`]). Destinations only, never content.
+    NetworkRefusedSummary,
     /// Standing grant created by the user (ADR-0039).
     StandingGrantCreate,
     /// Standing grant revoked (user, Emergency Stop, VM deleted).
@@ -171,6 +176,116 @@ pub struct NetworkAudit {
     /// `not_allowed`...), or the allowed endpoints for `network_policy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Refused attempts of the run, for `network_refused_summary`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<NetworkRefusedSummary>,
+}
+
+/// Refused destinations listed at most in a [`NetworkRefusedSummary`];
+/// attempts to further destinations are only counted.
+pub const MAX_REFUSED_DESTINATIONS: usize = 64;
+/// Refused DNS names listed at most in a [`NetworkRefusedSummary`];
+/// queries for further names are only counted.
+pub const MAX_REFUSED_DNS_NAMES: usize = 64;
+
+/// What the endpoint allowlist refused during a run (ADR-0033): proof that
+/// nothing reached a destination that was not approved. Destinations,
+/// names and counts only, never content. Bounded: at most
+/// [`MAX_REFUSED_DESTINATIONS`] destinations and [`MAX_REFUSED_DNS_NAMES`]
+/// names, the rest counted in `other_*`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NetworkRefusedSummary {
+    /// Refused TCP connection attempts and dropped UDP datagrams (IPv4) in
+    /// total, listed or not.
+    pub attempts: u64,
+    /// Distinct refused destinations, in order of first attempt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub destinations: Vec<RefusedDestination>,
+    /// Attempts to destinations beyond [`MAX_REFUSED_DESTINATIONS`].
+    #[serde(default)]
+    pub other_attempts: u64,
+    /// DNS queries answered "no such name" (unknown name, or an endpoint
+    /// not allowed at that moment), listed or not.
+    pub dns_queries: u64,
+    /// Distinct names refused by the DNS, in order of first query.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_names: Vec<RefusedDnsName>,
+    /// Refused queries for names beyond [`MAX_REFUSED_DNS_NAMES`].
+    #[serde(default)]
+    pub other_dns_queries: u64,
+    /// IPv6 frames dropped (no IPv6 destination is reachable).
+    #[serde(default)]
+    pub ipv6_dropped: u64,
+    /// Other frames dropped (other protocols, ARP for other addresses,
+    /// frames for other hosts).
+    #[serde(default)]
+    pub other_dropped: u64,
+}
+
+impl NetworkRefusedSummary {
+    /// One line for people: `N refused attempts to M destinations, K
+    /// refused DNS queries`.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let plural =
+            |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let listed = self.destinations.len() as u64;
+        let dest = if self.other_attempts > 0 {
+            format!("more than {listed} destinations")
+        } else {
+            plural(listed, "destination", "destinations")
+        };
+        format!(
+            "{} to {dest}, {}",
+            plural(self.attempts, "refused attempt", "refused attempts"),
+            plural(self.dns_queries, "refused DNS query", "refused DNS queries"),
+        )
+    }
+}
+
+/// Transport of a refused attempt.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NetTransport {
+    /// TCP connection attempt (SYN).
+    Tcp,
+    /// UDP datagram.
+    Udp,
+}
+
+/// A destination the guest tried and the allowlist refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RefusedDestination {
+    /// IPv4 address.
+    pub ip: std::net::Ipv4Addr,
+    /// Port.
+    pub port: u16,
+    /// Transport.
+    pub transport: NetTransport,
+    /// Why: `not_an_endpoint` (no endpoint there), `not_allowed` (an
+    /// endpoint not allowed at that moment), `connection_limit`.
+    pub reason: String,
+    /// Attempts.
+    pub count: u64,
+    /// First attempt.
+    pub first_at: UtcTimestamp,
+    /// Last attempt.
+    pub last_at: UtcTimestamp,
+}
+
+/// A name the guest asked for and the DNS of the allowlist refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RefusedDnsName {
+    /// Name as asked (lower case, with the suffix the guest added, if any).
+    pub name: String,
+    /// Queries.
+    pub count: u64,
+    /// First query.
+    pub first_at: UtcTimestamp,
+    /// Last query.
+    pub last_at: UtcTimestamp,
 }
 
 /// Recorded outcome.

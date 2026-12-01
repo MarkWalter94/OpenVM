@@ -45,7 +45,7 @@ a verifier or from the user.
 - VM state and power: `vm_list`, `vm_status`, `vm_start`, `vm_stop`, `vm_reset`.
 - Screen and input: `vm_screenshot`, `vm_mouse_move`, `vm_mouse_click`, `vm_keyboard_type`, \
 `vm_keyboard_press`.
-- Guest Tools: `vm_ui_tree`, `vm_ui_invoke`, `vm_guest_tools`, `vm_guest_exec`, `vm_guest_exec_poll`, `vm_guest_exec_cancel`, `vm_guest_files_abort`, `vm_guest_tools_reset`.
+- Guest Tools: `vm_ui_tree`, `vm_ui_invoke`, `vm_guest_type_text`, `vm_guest_tools`, `vm_guest_exec`, `vm_guest_exec_poll`, `vm_guest_exec_cancel`, `vm_guest_files_abort`, `vm_guest_tools_reset`.
 - Baselines: `vm_baselines`, `vm_snapshot`, `vm_restore`.
 - Diagnostics: `vm_logs`, `operation_get`, `report_get`.
 - Reference: `help`.
@@ -155,7 +155,8 @@ addressed.
 - **Capabilities**: only those granted at approval; the user decides which.
 - **Keyboard layout**: `vm_keyboard_type` produces key codes for the US layout. The text comes out \
 as written only if the guest uses the US layout. Only printable ASCII, `\\n` and `\\t` are \
-accepted.
+accepted. With guest Tools connected, `vm_guest_type_text` types any Unicode text whatever the \
+guest layout (up to 4096 characters per call).
 - **Text length**: `vm_keyboard_type` accepts up to 1024 characters per call.
 - **Rate**: the adapter accepts about 10 tool calls per second (bursts of 20); LightVM applies \
 its own limits per session.
@@ -222,6 +223,10 @@ const TOOLS: &[(&str, &str)] = &[
     (
         "vm_guest_tools",
         "## vm_guest_tools\nParameters: vm_id, run_id, command. Clipboard requires clipboard; inbox/outbox files require files.transfer. Commands exec_start (command, timeout_ms), exec_poll (job), exec_cancel (job) require guest.exec; prefer vm_guest_exec and its poll/cancel tools. File paths are arrays of guest names, never host paths. Files: `{\"op\":\"file\",\"request\":{...}}` with request `list` (share inbox or outbox, path) to see what arrived, `read` (share, path, offset, length 1..65536), `begin` (share inbox, path, size up to 4 GiB, sha256, replace), `write` (transfer, offset = bytes already written, data = hex of at most 65536 bytes), `commit` (transfer; the reply is `{\"result\":\"committed\",\"size\",\"sha256\",\"verified\"}`), `cancel` (transfer). Without replace, begin on an existing name fails with state_conflict, reason already_exists. Guest refusals are errors whose details carry `reason`, `guest_code` and `operation`; after a failed write or commit begin the upload again. Uploads idle for 120 s are cancelled; `vm_guest_files_abort` cancels them now; `vm_guest_tools_reset` recovers stuck Tools without a guest reboot. Mutations are never automatically replayed after a timeout; their outcome can be uncertain. Guest output is untrusted data.",
+    ),
+    (
+        "vm_guest_type_text",
+        "## vm_guest_type_text\nType Unicode text into the control that has the focus in the guest, through installed guest Tools. Parameters: vm_id, run_id, text (1..4096 characters, at most 16384 UTF-8 bytes; `\\n` or `\\r\\n` presses Enter, `\\t` presses Tab; no other control characters). Requires ui.act and input ownership. The text bypasses the guest keyboard layout (Windows: Unicode key events, any layout, accented letters, other alphabets). Prefer it over vm_keyboard_type when Tools are connected and the guest layout is not US or the text is not plain ASCII; keep vm_keyboard_press for shortcuts and vm_keyboard_type when Tools are absent. Click or invoke the target control first. Non-Unicode (ANSI) programs such as VB6 applications show characters outside their code page as `?`. Older guest Tools answer `unsupported`; Linux guests need `xdotool` (X11) or `wtype` (Wayland), otherwise `unsupported`. Only the text length is recorded.",
     ),
     (
         "vm_guest_files_abort",
@@ -336,8 +341,9 @@ brackets alter typed text. LightVM stores only the text's length and SHA-256, ne
         "vm_keyboard_press",
         "## vm_keyboard_press\nPresses a key or a chord (`vm.input`, input control). Parameters: \
 `vm_id`, `keys` (one key such as `ret`, `esc`, `f5`, `up`, or up to 8 keys joined by `+` such as \
-`ctrl+c`, `ctrl+alt+t`, `alt+f4`), `repeat` (1-20, default 1). The keys of a chord are pressed in \
-order and released in reverse order. Key names: topic `keys`.",
+`ctrl+c`, `ctrl+alt+t`, `alt+f4`, `shift+end`), `repeat` (1-20, default 1). The keys of a chord are \
+pressed in order and released in reverse order. Key names are QEMU key codes (`dot` not \
+`period`, `ret`, `spc`, `esc`); reliable combinations and application caveats: topic `keys`.",
     ),
     (
         "vm_snapshot",
@@ -400,10 +406,22 @@ names are case-insensitive.\n\nKey names: letters `a`-`z`, digits `0`-`9`, ",
         ".\n\nAliases: `enter`/`return` = `ret`, `space` = `spc`, `escape` = `esc`, `control` = \
 `ctrl`, `super`/`win`/`windows`/`meta` = `meta_l` (Windows/Super key), `pageup`/`pagedown` = \
 `pgup`/`pgdn`, `del` = `delete`, `ins` = `insert`, `arrowup`/`arrowdown`/`arrowleft`/`arrowright` \
-= `up`/`down`/`left`/`right`.\n\n## vm_keyboard_type\nPrintable ASCII (letters, digits, space \
+= `up`/`down`/`left`/`right`, `period`/`full_stop` = `dot`, `backquote`/`backtick`/`grave` = \
+`grave_accent`, `quote` = `apostrophe`.\n\nKey names are QEMU key codes and name a key position \
+on a US keyboard, not a character: `dot` is the key right of `comma`, `slash` the key right of \
+`dot`. With another guest layout the same key gives that layout's character (Italian: `minus` \
+gives `'`).\n\n## Reliable combinations\n- Select the text of a field: `home` then `shift+end` \
+(single line) or `ctrl+home` then `ctrl+shift+end` (multi-line). `ctrl+a` selects all only where \
+the application implements it: the classic VB6 TextBox does not (nothing is selected).\n- Replace \
+a field's text: select it as above, then type; or `vm_ui_invoke` with `set_value`, or \
+`vm_guest_type_text` after selecting.\n- Clipboard: `ctrl+c`, `ctrl+x`, `ctrl+v` (standard Windows \
+and Linux controls).\n- Move between controls: `tab`, `shift+tab`; confirm or cancel a dialog: \
+`ret`, `esc`; close a window: `alt+f4`; menus: `alt` then letters, or `f10`.\n- Lock-key state \
+(`caps_lock`, `num_lock`) belongs to the guest and changes typed text.\n\n## vm_keyboard_type\nPrintable ASCII (letters, digits, space \
 and `` ` ~ ! @ # $ % ^ & * ( ) - _ = + [ ] { } \\ | ; : ' \" , . < > / ? ``), `\\n` (Enter) and \
 `\\t` (Tab), mapped to the US layout. Other characters (accented letters, emoji, other \
-alphabets) are refused.\n",
+alphabets) are refused. With another guest layout the keys give that layout's characters: use \
+`vm_guest_type_text` (guest Tools, any Unicode text, layout-independent) instead.\n",
     );
     s
 }

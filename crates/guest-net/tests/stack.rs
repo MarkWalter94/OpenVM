@@ -1,7 +1,9 @@
 //! Integration coverage of the production guest network.
 include!("common/stack_guest.rs");
 
-use guest_net::{ConnOutcome, DenyReason};
+use guest_net::{
+    ConnOutcome, DenyReason, MAX_SUMMARY_DESTINATIONS, MAX_SUMMARY_NAMES, RefusedSummary, Transport,
+};
 use smoltcp::socket::dhcpv4;
 use smoltcp::wire::Ipv4Cidr;
 use std::collections::BTreeSet;
@@ -474,4 +476,167 @@ fn reset_of_a_silent_guest_survives_an_expired_arp_entry() {
     let recs = wait_records(&stack, 1);
     assert_eq!(connections(&recs).len(), 1);
     assert_eq!(stack.stats().open_connections, 0);
+}
+
+fn with_aliases(sql: SocketAddr, wcf: SocketAddr) -> NetConfig {
+    let mut c = NetConfig::new(endpoints(sql, wcf));
+    c.aliases = vec![
+        ("PC-MORTALI".into(), "sql.lan".into()),
+        ("sqlalias.corp".into(), "SQL.LAN".into()),
+        ("wcf-alias".into(), "WcfHost".into()),
+    ];
+    c
+}
+
+#[test]
+fn aliases_resolve_like_the_endpoint_name_while_it_is_allowed() {
+    let (sql, accepted) = line_server();
+    let (stack, mut g) = start(with_aliases(sql, sql), &["sql.lan"]);
+    g.configure();
+    for name in [
+        "PC-MORTALI",
+        "pc-mortali",
+        // What Windows asks for a single-label name: the name with the
+        // DHCP search suffix (and without it if unqualified queries are on).
+        "PC-MORTALI.lightvm.internal",
+        "sqlalias.corp",
+        "sqlalias.corp.lightvm.internal",
+    ] {
+        assert_eq!(g.dns(name, 1), Some((0, vec![VIP_SQL])), "{name}");
+    }
+    assert_eq!(g.dns("pc-mortali", 28), Some((0, vec![])), "AAAA: no data");
+    // The primary suffix of a domain-joined guest is tried first: refused,
+    // then the search suffix answers.
+    assert_eq!(g.dns("pc-mortali.corp.example", 1), Some((3, vec![])));
+    // The alias of an endpoint not allowed does not resolve.
+    assert_eq!(g.dns("wcf-alias", 1), Some((3, vec![])));
+    stack.set_allowed(["sql.lan".to_owned(), "wcfhost".to_owned()]);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(g.dns("WCF-ALIAS", 1), Some((0, vec![VIP_WCF])));
+    // An alias is never a key of the allowed set.
+    stack.set_allowed(["pc-mortali".to_owned()]);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(g.dns("pc-mortali", 1), Some((3, vec![])));
+    assert_eq!(g.dns("sql.lan", 1), Some((3, vec![])));
+    let h = g.connect(VIP_SQL, 1433);
+    g.refused(h);
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn invalid_aliases_are_refused() {
+    let a: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    for (alias, endpoint) in [
+        ("SQL.LAN", "sql.lan"),
+        ("wcfhost", "sql.lan"),
+        ("x", "nope"),
+        ("*.corp", "sql.lan"),
+        ("10.0.2.5", "sql.lan"),
+        ("x.lightvm.internal", "sql.lan"),
+    ] {
+        let mut c = with_aliases(a, a);
+        c.aliases.push((alias.into(), endpoint.into()));
+        assert!(c.validate().is_err(), "{alias} -> {endpoint}");
+    }
+    let mut c = with_aliases(a, a);
+    c.aliases.push(("PC-mortali.".into(), "sql.lan".into()));
+    assert!(c.validate().is_err(), "repeated alias");
+    with_aliases(a, a).validate().unwrap();
+}
+
+#[test]
+fn refused_summary_counts_destinations_and_names() {
+    let (sql, _) = line_server();
+    let (stack, mut g) = start(with_aliases(sql, sql), &["sql.lan"]);
+    g.configure();
+    assert!(g.dns("sql.lan", 1).is_some());
+    for _ in 0..2 {
+        assert_eq!(g.dns("WPAD", 1), Some((3, vec![])));
+    }
+    assert_eq!(g.dns("wcfhost", 1), Some((3, vec![])));
+    let h = g.connect(VIP_WCF, 8733);
+    g.refused(h);
+    let h = g.connect(VIP_SQL, 445);
+    g.refused(h);
+    let mut s = udp::Socket::new(
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 2048]),
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 2048]),
+    );
+    s.bind(5353).unwrap();
+    let u = g.sockets.add(s);
+    g.sockets
+        .get_mut::<udp::Socket<'static>>(u)
+        .send_slice(b"x", IpEndpoint::new(IpAddress::Ipv4(GATEWAY_IP), 1434))
+        .unwrap();
+    g.until("datagram dropped", |_| stack.stats().udp_dropped >= 1);
+    let r = stack.refused();
+    let find = |ip: Ipv4Addr, port: u16| {
+        r.destinations
+            .iter()
+            .find(|d| d.destination == SocketAddrV4::new(ip, port))
+            .unwrap_or_else(|| panic!("{ip}:{port} in {r:?}"))
+    };
+    let wcf = find(VIP_WCF, 8733);
+    assert_eq!(
+        (wcf.transport, wcf.reason),
+        (Transport::Tcp, DenyReason::NotAllowed)
+    );
+    assert!(wcf.count >= 1 && wcf.first_at <= wcf.last_at);
+    assert_eq!(find(VIP_SQL, 445).reason, DenyReason::NotAnEndpoint);
+    let udp = find(GATEWAY_IP, 1434);
+    assert_eq!((udp.transport, udp.count), (Transport::Udp, 1));
+    assert_eq!(
+        r.attempts,
+        r.destinations.iter().map(|d| d.count).sum::<u64>()
+    );
+    assert_eq!(r.other_attempts, 0);
+    let names: Vec<(&str, u64)> = r
+        .dns_names
+        .iter()
+        .map(|n| (n.name.as_str(), n.count))
+        .collect();
+    assert_eq!(names, [("wpad", 2), ("wcfhost", 1)]);
+    assert_eq!(r.dns_queries, 3);
+    let mut stack = stack;
+    stack.stop();
+    assert_eq!(stack.refused(), r, "kept after the stop");
+}
+
+#[test]
+fn refused_summary_is_bounded_and_merges() {
+    let t0 = std::time::SystemTime::UNIX_EPOCH;
+    let t1 = t0 + Duration::from_secs(1);
+    let mut s = RefusedSummary::default();
+    for i in 0..100u16 {
+        let d = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 1), i);
+        s.add_attempt(d, Transport::Tcp, DenyReason::NotAnEndpoint, 1, t1, t1);
+        s.add_dns(&format!("n{i}.example"), 1, t1, t1);
+    }
+    assert_eq!(s.destinations.len(), MAX_SUMMARY_DESTINATIONS);
+    assert_eq!(s.dns_names.len(), MAX_SUMMARY_NAMES);
+    assert_eq!((s.attempts, s.other_attempts), (100, 36));
+    assert_eq!((s.dns_queries, s.other_dns_queries), (100, 36));
+    let mut later = RefusedSummary::default();
+    let first = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 1), 0);
+    later.add_attempt(first, Transport::Tcp, DenyReason::NotAnEndpoint, 2, t0, t0);
+    later.add_attempt(
+        SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 443),
+        Transport::Udp,
+        DenyReason::NotAnEndpoint,
+        1,
+        t0,
+        t0,
+    );
+    later.add_dns("N0.example.", 1, t0, t0);
+    later.ipv6_dropped = 3;
+    s.merge(&later);
+    assert_eq!((s.attempts, s.other_attempts), (103, 37));
+    assert_eq!(s.destinations[0].count, 3);
+    assert_eq!(
+        (s.destinations[0].first_at, s.destinations[0].last_at),
+        (t0, t1)
+    );
+    assert_eq!(s.dns_names[0].count, 2);
+    assert_eq!(s.dns_queries, 101);
+    assert_eq!(s.ipv6_dropped, 3);
 }

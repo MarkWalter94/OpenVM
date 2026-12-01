@@ -1009,6 +1009,16 @@ pub struct AgentVmView {
     /// session was granted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_shares: Vec<AgentShareView>,
+    /// Last guest clock check of the current run by LightVM Tools (absent
+    /// before the first one, without Tools, or with the clock sync off).
+    /// Additive field: older clients ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_clock: Option<crate::ToolsClockStatus>,
+    /// What the endpoint allowlist refused so far in the current run
+    /// (ADR-0033): destinations and DNS names with counts, bounded. Absent
+    /// when the run has no allowlist network. Additive field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_refused: Option<crate::NetworkRefusedSummary>,
 }
 
 /// A configured Tools share as the agent sees it.
@@ -1039,6 +1049,10 @@ pub struct AgentEndpointView {
     pub virtual_ip: std::net::Ipv4Addr,
     /// TCP port.
     pub port: u16,
+    /// Other DNS names of the same endpoint inside the guest. Additive
+    /// field: absent when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 /// Outcome of a session request, in [`ServiceEvent::SessionRequestClosed`].
@@ -1113,6 +1127,12 @@ pub struct VmSummary {
     /// the guest runs. Additive field: older clients ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vcpu_halt: Option<VcpuHalt>,
+    /// What the endpoint allowlist refused so far in the current run
+    /// (ADR-0033): destinations and DNS names with counts, bounded. Present
+    /// while the VM runs with the endpoint allowlist or filtered Internet.
+    /// Additive field: older clients ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_refused: Option<crate::NetworkRefusedSummary>,
 }
 
 /// Guest whose virtual CPUs stopped and were not restarted automatically, in

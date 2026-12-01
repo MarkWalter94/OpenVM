@@ -29,6 +29,36 @@ TRANSFER_IDLE = 120.0
 MAX_EXEC_MS = 3600000
 DAV_MODIFIED = "Mon, 01 Jan 2001 00:00:00 GMT"
 DAV_CREATED = "2001-01-01T00:00:00Z"
+TYPE_MAX_CHARS = 4096
+TYPE_MAX_BYTES = 16 * 1024
+# The pauses between typed keys of one call fit in this budget: the host
+# waits 5 s for the reply.
+TYPE_BUDGET_MS = 3000
+# Host times outside 2000-01-01..9999-12-31 are never applied.
+CLOCK_MIN_MS, CLOCK_MAX_MS = 946684800000, 253402300799000
+
+
+def clock_set(command, now_ns=None, settime=None):
+    """Supervisor clock sync: set the clock to the host UTC time when the
+    drift exceeds the threshold. The reply always carries the drift
+    measured before; setting the clock needs root (clock_denied otherwise)."""
+    host, threshold = command.get("unix_ms"), command.get("threshold_ms", 2000)
+    if (type(host) is not int or not CLOCK_MIN_MS <= host <= CLOCK_MAX_MS
+            or type(threshold) is not int or not 1000 <= threshold <= 3600000):
+        return dict(result="error", code="clock_invalid")
+    drift = (now_ns or time.time_ns)() // 1000000 - host
+    if abs(drift) <= threshold:
+        return dict(result="clock", drift_ms=drift, set=False)
+    try:
+        if settime is None:
+            time.clock_settime_ns(time.CLOCK_REALTIME, host * 1000000)
+        else:
+            settime(host * 1000000)
+    except PermissionError:
+        return dict(result="clock", drift_ms=drift, set=False, code="clock_denied")
+    except (AttributeError, OSError):
+        return dict(result="clock", drift_ms=drift, set=False, code="clock_failed")
+    return dict(result="clock", drift_ms=drift, set=True)
 
 
 class FileError(ValueError):
@@ -465,6 +495,32 @@ class Desktop:
                 return result.decode("utf-8")
 
     @staticmethod
+    def type_text(text):
+        """Unicode text for the focused control, independent of the keyboard
+        layout: xdotool (X11) or wtype (Wayland) read it from stdin, never
+        from the command line. Without them: unsupported."""
+        if (type(text) is not str or not text or len(text) > TYPE_MAX_CHARS
+                or any((ord(c) < 32 and c not in "\n\r\t") or 0x7f <= ord(c) <= 0x9f
+                       or 0xd800 <= ord(c) <= 0xdfff for c in text)
+                or len(text.encode()) > TYPE_MAX_BYTES):
+            return dict(result="error", code="type_limit")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if os.environ.get("WAYLAND_DISPLAY"):
+            command = ["wtype", "-"]
+        else:
+            # 8 ms between keys for short texts, less for long ones.
+            delay = min(8, TYPE_BUDGET_MS // len(text))
+            command = ["xdotool", "type", "--clearmodifiers", "--delay", str(delay), "--file", "-"]
+        try:
+            subprocess.run(command, input=text.encode(), stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=4.5, check=True)
+        except FileNotFoundError:
+            return dict(result="error", code="unsupported")
+        except (subprocess.SubprocessError, OSError):
+            return dict(result="error", code="input_blocked")
+        return dict(result="ok")
+
+    @staticmethod
     def clean(text):
         return "".join(c for c in str(text or "") if ord(c) >= 32 or c in "\n\t")[:1024]
 
@@ -668,6 +724,10 @@ def control_loop(bootstrap):
                             reply = dict(result="file", reply=files.call(command["request"]))
                         except FileError as error:
                             reply = dict(result="file", reply=dict(result="error", code=error.code))
+                    elif op == "type_text":
+                        reply = desktop.type_text(command["text"])
+                    elif op == "clock_set":
+                        reply = clock_set(command)
                     elif op == "flush":
                         files.reap()
                         if files.transfers:

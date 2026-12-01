@@ -285,6 +285,7 @@ impl ToolsRun {
             gate.clone(),
         )
         .map_err(public)?;
+        control.set_clock_sync(config.clock_sync);
         Ok(Self {
             files,
             control,

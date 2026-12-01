@@ -231,6 +231,59 @@ class ChannelRetry(unittest.TestCase):
     def test_second_failure_is_reported(self):
         with self.assertRaises(EOFError): self.run_call('list', [EOFError('closed'), EOFError('closed')])
 
+class ClockSync(unittest.TestCase):
+    HOST = 1798761599000
+    def test_drift_within_threshold_is_only_reported(self):
+        calls = []
+        reply = guest.clock_set(dict(unix_ms=self.HOST, threshold_ms=2000), now_ns=lambda: (self.HOST - 1500) * 1000000, settime=calls.append)
+        self.assertEqual(reply, dict(result='clock', drift_ms=-1500, set=False))
+        self.assertEqual(calls, [])
+    def test_clock_set_beyond_threshold(self):
+        calls = []
+        reply = guest.clock_set(dict(unix_ms=self.HOST, threshold_ms=2000), now_ns=lambda: (self.HOST - 90000) * 1000000, settime=calls.append)
+        self.assertEqual(reply, dict(result='clock', drift_ms=-90000, set=True))
+        self.assertEqual(calls, [self.HOST * 1000000])
+    def test_without_root_the_drift_is_still_reported(self):
+        def denied(_):
+            raise PermissionError(1, 'Operation not permitted')
+        reply = guest.clock_set(dict(unix_ms=self.HOST, threshold_ms=2000), now_ns=lambda: (self.HOST + 5000) * 1000000, settime=denied)
+        self.assertEqual(reply, dict(result='clock', drift_ms=5000, set=False, code='clock_denied'))
+    def test_implausible_host_times_are_never_applied(self):
+        for command in (dict(unix_ms=0, threshold_ms=2000), dict(unix_ms=self.HOST, threshold_ms=0),
+                        dict(unix_ms=True, threshold_ms=2000), dict(unix_ms=str(self.HOST), threshold_ms=2000)):
+            with self.subTest(command=command):
+                self.assertEqual(guest.clock_set(command, settime=self.fail), dict(result='error', code='clock_invalid'))
+
+class TypeText(unittest.TestCase):
+    def test_x11_text_goes_through_stdin_with_newlines_normalized(self):
+        with mock.patch.dict(guest.os.environ, {}, clear=True), mock.patch.object(guest.subprocess, 'run') as run:
+            self.assertEqual(guest.Desktop.type_text('Caff\u00e8 -n\r\nriga\t\U0001F600'), dict(result='ok'))
+        args, options = run.call_args
+        self.assertEqual(args[0], ['xdotool', 'type', '--clearmodifiers', '--delay', '8', '--file', '-'])
+        self.assertEqual(options['input'], 'Caff\u00e8 -n\nriga\t\U0001F600'.encode())
+        self.assertNotIn('shell', options)
+    def test_long_x11_text_fits_the_host_deadline(self):
+        with mock.patch.dict(guest.os.environ, {}, clear=True), mock.patch.object(guest.subprocess, 'run') as run:
+            guest.Desktop.type_text('a' * 1000)
+            self.assertEqual(run.call_args[0][0][4], '3')
+            guest.Desktop.type_text('a' * 4096)
+            self.assertEqual(run.call_args[0][0][4], '0')
+    def test_wayland_uses_wtype(self):
+        with mock.patch.dict(guest.os.environ, {'WAYLAND_DISPLAY': 'wayland-0'}, clear=True), mock.patch.object(guest.subprocess, 'run') as run:
+            guest.Desktop.type_text('x')
+        self.assertEqual(run.call_args[0][0], ['wtype', '-'])
+    def test_missing_helper_is_unsupported(self):
+        with mock.patch.object(guest.subprocess, 'run', side_effect=FileNotFoundError('xdotool')):
+            self.assertEqual(guest.Desktop.type_text('x'), dict(result='error', code='unsupported'))
+    def test_limits_and_control_characters_are_refused_before_typing(self):
+        with mock.patch.object(guest.subprocess, 'run') as run:
+            for text in ('', 'a' * 4097, 'a\x1b', 'a\x85', 'a\ud800', None):
+                with self.subTest(text=text if text is None else text[:8]):
+                    self.assertEqual(guest.Desktop.type_text(text), dict(result='error', code='type_limit'))
+            self.assertEqual(guest.Desktop.type_text('\u20ac' * 4096), dict(result='ok'))
+            self.assertEqual(guest.Desktop.type_text('\U0001F600' * 4097), dict(result='error', code='type_limit'))
+        self.assertEqual(run.call_count, 1)
+
 class WebDAV(unittest.TestCase):
     def test_invalid_paths_are_refused_before_any_host_request(self):
         class Channel:

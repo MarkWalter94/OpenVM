@@ -18,7 +18,8 @@ use crate::frame::{self, Class, Dropped};
 use crate::transport::{FrameSink, Link};
 use crate::{
     ConnOutcome, ConnRecord, DNS_IP, DeniedAttempt, DenyReason, GATEWAY_IP, GATEWAY_MAC,
-    MAX_DENIED_RECORDS, MAX_PENDING_RECORDS, NetConfig, NetRecord, NetStats, PREFIX_LEN, dhcp, dns,
+    MAX_DENIED_RECORDS, MAX_PENDING_RECORDS, NetConfig, NetRecord, NetStats, PREFIX_LEN,
+    RefusedSummary, Transport, dhcp, dns,
 };
 
 /// Receive buffer of a proxied guest connection (guest → host).
@@ -75,6 +76,7 @@ struct Shared {
     stats: Mutex<NetStats>,
     records: Mutex<VecDeque<NetRecord>>,
     allowed: Mutex<BTreeSet<String>>,
+    refused: Mutex<RefusedSummary>,
     running: std::sync::atomic::AtomicBool,
 }
 
@@ -173,6 +175,14 @@ impl NetStack {
     #[must_use]
     pub fn stats(&self) -> NetStats {
         *lock(&self.shared.stats)
+    }
+
+    /// Bounded summary of what the stack refused since it started
+    /// (destinations and DNS names with counts). Still available after
+    /// [`Self::stop`].
+    #[must_use]
+    pub fn refused(&self) -> RefusedSummary {
+        lock(&self.shared.refused).clone()
     }
 
     /// Records produced since the last call.
@@ -355,6 +365,9 @@ struct Stack {
     owned: BTreeSet<Ipv4Addr>,
     by_vaddr: HashMap<SocketAddrV4, usize>,
     names: Vec<String>,
+    /// Every DNS name of an endpoint (its name and its aliases,
+    /// normalized) → endpoint index.
+    dns_names: HashMap<String, usize>,
     allowed: BTreeSet<String>,
     conns: Vec<Conn>,
     shared: Arc<Shared>,
@@ -395,11 +408,22 @@ impl Stack {
             .enumerate()
             .map(|(i, e)| (e.virtual_addr(), i))
             .collect();
-        let names = cfg
+        let names: Vec<String> = cfg
             .endpoints
             .iter()
             .map(|e| dns::normalize(&e.name))
             .collect();
+        let mut dns_names: HashMap<String, usize> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i))
+            .collect();
+        for (alias, endpoint) in &cfg.aliases {
+            let endpoint = dns::normalize(endpoint);
+            if let Some(i) = names.iter().position(|n| *n == endpoint) {
+                dns_names.entry(dns::normalize(alias)).or_insert(i);
+            }
+        }
         let bucket = cfg.max_bytes_per_second.map(Bucket::new);
         Self {
             cfg,
@@ -409,6 +433,7 @@ impl Stack {
             owned,
             by_vaddr,
             names,
+            dns_names,
             allowed,
             conns: Vec::new(),
             shared,
@@ -510,13 +535,32 @@ impl Stack {
 
     fn deny(&mut self, destination: SocketAddrV4, reason: DenyReason) {
         self.stats.refused += 1;
+        let at = SystemTime::now();
+        lock(&self.shared.refused).add_attempt(destination, Transport::Tcp, reason, 1, at, at);
         if self.denied_records < MAX_DENIED_RECORDS {
             self.denied_records += 1;
             self.shared.push(NetRecord::Denied(DeniedAttempt {
-                at: SystemTime::now(),
+                at,
                 destination,
                 reason,
             }));
+        }
+    }
+
+    /// A UDP datagram dropped (not DHCP or DNS to the stack): counted, and
+    /// summarized by destination when it could be parsed.
+    fn drop_udp(&mut self, destination: Option<SocketAddrV4>) {
+        self.stats.udp_dropped += 1;
+        if let Some(d) = destination {
+            let at = SystemTime::now();
+            lock(&self.shared.refused).add_attempt(
+                d,
+                Transport::Udp,
+                DenyReason::NotAnEndpoint,
+                1,
+                at,
+                at,
+            );
         }
     }
 
@@ -540,10 +584,16 @@ impl Stack {
                 src_mac,
                 src,
             } => self.on_dns(&payload, src_mac, src),
-            Class::Drop(Dropped::Udp) => self.stats.udp_dropped += 1,
-            Class::Drop(Dropped::Ipv6) => self.stats.ipv6_dropped += 1,
+            Class::Drop(Dropped::Udp(dst)) => self.drop_udp(dst),
+            Class::Drop(Dropped::Ipv6) => {
+                self.stats.ipv6_dropped += 1;
+                lock(&self.shared.refused).ipv6_dropped += 1;
+            }
             Class::Drop(Dropped::TcpOutside(dst)) => self.deny(dst, DenyReason::NotAnEndpoint),
-            Class::Drop(Dropped::Other) => self.stats.other_dropped += 1,
+            Class::Drop(Dropped::Other) => {
+                self.stats.other_dropped += 1;
+                lock(&self.shared.refused).other_dropped += 1;
+            }
         }
     }
 
@@ -657,17 +707,22 @@ impl Stack {
             self.stats.udp_dropped += 1;
             return;
         };
+        // The name or an alias of an endpoint allowed now.
         let resolve = |name: &str| {
-            self.names
-                .iter()
-                .position(|n| n == name)
-                .filter(|_| self.allowed.contains(name))
+            self.dns_names
+                .get(name)
+                .copied()
+                .filter(|&i| self.allowed.contains(&self.names[i]))
                 .map(|i| self.cfg.endpoints[i].virtual_ip)
         };
         let answer = dns::decide(&q, &resolve);
         match answer {
             dns::Answer::Address(_) => self.stats.dns_answered += 1,
             _ => self.stats.dns_refused += 1,
+        }
+        if answer == dns::Answer::NxDomain {
+            let at = SystemTime::now();
+            lock(&self.shared.refused).add_dns(&q.name, 1, at, at);
         }
         let reply = dns::build_response(payload, &q, answer);
         let f = frame::udp_frame(src_mac, SocketAddrV4::new(DNS_IP, 53), src, &reply);

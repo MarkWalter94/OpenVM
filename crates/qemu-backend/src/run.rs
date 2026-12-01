@@ -1388,6 +1388,8 @@ impl QemuRun {
     ) -> Result<()> {
         self.ensure_run(run_id)?;
         self.ensure_alive()?;
+        // Common aliases (`period`, `enter`) become the allowlisted qcode.
+        let events = &crate::input::canonical_events(events);
         validate_events(geometry, events)?;
         if let Some(g) = *lock(&self.geometry)
             && g != geometry

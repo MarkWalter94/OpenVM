@@ -116,6 +116,14 @@ mod uploads {
     }
 
     fn setup() -> Setup {
+        setup_with(ToolsConfig {
+            enabled: true,
+            files_transfer: true,
+            ..Default::default()
+        })
+    }
+
+    fn setup_with(tools: ToolsConfig) -> Setup {
         let guest = Arc::new(Mutex::new(FakeGuestTools {
             connected: true,
             ..Default::default()
@@ -127,11 +135,7 @@ mod uploads {
         };
         let mut engine = sample_engine(backend, audit.clone());
         let mut config = sample_config("tools");
-        config.tools = ToolsConfig {
-            enabled: true,
-            files_transfer: true,
-            ..Default::default()
-        };
+        config.tools = tools;
         let vm = engine.create_vm(&Caller::User, config).unwrap().id;
         engine
             .submit(
@@ -381,6 +385,96 @@ mod uploads {
             .call(ToolCall::FileAbort { transfer: Some(a) })
             .unwrap_err();
         assert_eq!(Setup::reason(&e), "transfer_unknown");
+    }
+
+    fn ui_act() -> ToolsConfig {
+        ToolsConfig {
+            enabled: true,
+            ui_inspect: true,
+            ui_act: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn type_text_reaches_the_focused_control_and_records_only_its_length() {
+        let mut s = setup_with(ui_act());
+        let before = s.audit.events().len();
+        let text = "Caff\u{e8} \u{1F600}\r\nriga\t";
+        assert_eq!(
+            s.call(ToolCall::TypeText { text: text.into() }).unwrap(),
+            ToolReply::Ok
+        );
+        assert_eq!(s.guest.lock().unwrap().typed, [text]);
+        let events = s.audit.events()[before..].to_vec();
+        let last = events
+            .iter()
+            .rev()
+            .find(|e| e.action == AuditAction::ToolsCall)
+            .unwrap();
+        let detail = last.tools.clone().unwrap();
+        assert_eq!(detail.feature, "ui.act");
+        assert_eq!(detail.reason.as_deref(), Some("type_text"));
+        assert_eq!(detail.bytes, Some(text.len() as u64));
+        let json = serde_json::to_string(&events).unwrap();
+        assert!(!json.contains("Caff") && !json.contains("riga"), "{json}");
+    }
+
+    #[test]
+    fn type_text_is_bounded_before_the_guest() {
+        // Without ui.act the run's channel gate refuses it (lightvm-tools
+        // `type_text_needs_ui_act_and_is_bounded_before_sending`); the fake
+        // backend has no gate.
+        let mut s = setup_with(ui_act());
+        for (text, limit) in [
+            (String::new(), "empty"),
+            ("a".repeat(4097), "4096"),
+            ("a\u{1b}".into(), "control character"),
+        ] {
+            let e = s.call(ToolCall::TypeText { text }).unwrap_err();
+            assert_eq!(e.code, ErrorCode::InvalidArgument, "{e:?}");
+            assert!(e.message.contains(limit), "{}", e.message);
+        }
+        assert!(s.guest.lock().unwrap().typed.is_empty());
+    }
+
+    #[test]
+    fn a_failed_clock_sync_is_audited_once_per_run() {
+        let mut s = setup();
+        // The supervisor loop learns the running VMs from the state changes.
+        s.engine.state_changes();
+        let status = |error: Option<&str>| lightvm_proto::ToolsClockStatus {
+            checked_at: lightvm_proto::UtcTimestamp::now(),
+            drift_ms: Some(-90_000),
+            corrected: false,
+            error: error.map(Into::into),
+        };
+        s.guest.lock().unwrap().clock = Some(status(None));
+        s.engine.sync_tools();
+        let clock = |s: &Setup| {
+            s.audit
+                .events()
+                .into_iter()
+                .filter(|e| e.tools.as_ref().is_some_and(|t| t.feature == "clock_sync"))
+                .collect::<Vec<_>>()
+        };
+        assert!(clock(&s).is_empty());
+        s.guest.lock().unwrap().clock = Some(status(Some("tools_disconnected")));
+        s.engine.sync_tools();
+        assert!(clock(&s).is_empty(), "a lost connection is retried");
+        s.guest.lock().unwrap().clock = Some(status(Some("clock_denied")));
+        for _ in 0..3 {
+            s.engine.sync_tools();
+        }
+        let events = clock(&s);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].actor, lightvm_proto::Actor::System);
+        assert_eq!(events[0].outcome, lightvm_proto::AuditOutcome::Failed);
+        assert_eq!(events[0].run_id, Some(s.run));
+        assert_eq!(
+            events[0].tools.as_ref().unwrap().reason.as_deref(),
+            Some("clock_denied")
+        );
     }
 
     #[test]

@@ -391,6 +391,7 @@ pub fn event_text(e: &ReportEventBody) -> String {
                 "network_connection" => "Network connection",
                 "network_denied" => "Network connection refused",
                 "network_policy" => "Allowed network endpoints changed",
+                "network_refused_summary" => "Network refusals of the run",
                 _ => "Network",
             };
             let mut s = what.to_owned();

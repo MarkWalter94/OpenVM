@@ -10,7 +10,8 @@
 //!   endpoint in `10.0.2.0/24`;
 //! - **DHCP** ([`dhcp`]): a fixed lease for the guest with mask, DNS server
 //!   and search domain, never a router;
-//! - **DNS** ([`dns`]): only the names of the endpoints allowed at that moment
+//! - **DNS** ([`dns`]): only the names (and the aliases,
+//!   [`NetConfig::aliases`]) of the endpoints allowed at that moment
 //!   resolve, to their virtual addresses; every other name is `NXDOMAIN`; no
 //!   query is forwarded anywhere;
 //! - **ARP** for the gateway, the DNS server and the virtual addresses; ICMP
@@ -26,7 +27,9 @@
 //! connections to an endpoint that leaves the set are reset at once. Limits:
 //! concurrent connections and bytes per second ([`NetConfig`]). Every
 //! proxied connection and every refused attempt is reported as a
-//! [`NetRecord`] (endpoint, addresses, byte counts, outcome; never content).
+//! [`NetRecord`] (endpoint, addresses, byte counts, outcome; never content);
+//! every refused attempt, dropped datagram and refused DNS name is also
+//! counted in a bounded [`RefusedSummary`] ([`NetStack::refused`]).
 
 #[cfg(test)]
 extern crate self as guest_net;
@@ -126,6 +129,11 @@ pub struct NetConfig {
     /// Endpoints of the VM (resolved). The allowed subset is given
     /// separately and can change at run time.
     pub endpoints: Vec<EndpointSpec>,
+    /// Extra DNS names of endpoints: `(alias, endpoint name)`. An alias
+    /// resolves (with and without [`DOMAIN_SUFFIX`]) to the virtual address
+    /// of its endpoint while that endpoint is allowed; it is never a key of
+    /// the allowed set.
+    pub aliases: Vec<(String, String)>,
     /// Concurrent proxied connections; a new one beyond the limit is
     /// refused (RST).
     pub max_connections: usize,
@@ -151,6 +159,7 @@ impl NetConfig {
             public_endpoints: BTreeSet::new(),
             advertise_dns: true,
             endpoints,
+            aliases: Vec::new(),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_bytes_per_second: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -159,9 +168,33 @@ impl NetConfig {
         }
     }
 
-    /// Checks names, addresses and ports: names unique (case-insensitive),
-    /// virtual addresses in the allowed range, `virtual address:port` unique.
+    /// Checks names, aliases, addresses and ports: names and aliases unique
+    /// together (case-insensitive), each alias naming an endpoint, virtual
+    /// addresses in the allowed range, `virtual address:port` unique.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_endpoints()?;
+        let mut names: BTreeSet<String> = self
+            .endpoints
+            .iter()
+            .map(|e| dns::normalize(&e.name))
+            .collect();
+        for (alias, endpoint) in &self.aliases {
+            dns::check_name(alias)?;
+            if !self
+                .endpoints
+                .iter()
+                .any(|e| dns::normalize(&e.name) == dns::normalize(endpoint))
+            {
+                return Err(format!("alias `{alias}`: no endpoint `{endpoint}`"));
+            }
+            if !names.insert(dns::normalize(alias)) {
+                return Err(format!("alias `{alias}` repeated"));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_endpoints(&self) -> Result<(), String> {
         let mut names = BTreeSet::new();
         let mut addrs = BTreeSet::new();
         for e in &self.endpoints {
@@ -330,4 +363,151 @@ pub struct NetStats {
     pub bytes_to_guest: u64,
     /// Records lost because nobody took them in time.
     pub records_dropped: u64,
+}
+
+/// Distinct destinations listed at most in a [`RefusedSummary`].
+pub const MAX_SUMMARY_DESTINATIONS: usize = 64;
+/// Distinct DNS names listed at most in a [`RefusedSummary`].
+pub const MAX_SUMMARY_NAMES: usize = 64;
+
+/// Transport of a refused attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Transport {
+    /// TCP connection attempt (SYN).
+    Tcp,
+    /// UDP datagram.
+    Udp,
+}
+
+/// A destination of a [`RefusedSummary`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedDestination {
+    /// Destination the guest tried.
+    pub destination: SocketAddrV4,
+    /// Transport.
+    pub transport: Transport,
+    /// Why it was refused (UDP: always [`DenyReason::NotAnEndpoint`]).
+    pub reason: DenyReason,
+    /// Attempts.
+    pub count: u64,
+    /// First attempt.
+    pub first_at: SystemTime,
+    /// Last attempt.
+    pub last_at: SystemTime,
+}
+
+/// A DNS name of a [`RefusedSummary`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedName {
+    /// Name as asked (normalized: lower case, no trailing dot).
+    pub name: String,
+    /// Queries.
+    pub count: u64,
+    /// First query.
+    pub first_at: SystemTime,
+    /// Last query.
+    pub last_at: SystemTime,
+}
+
+/// Bounded summary of what a stack refused: TCP connection attempts and UDP
+/// datagrams by destination (at most [`MAX_SUMMARY_DESTINATIONS`]
+/// distinct, the rest counted in `other_attempts`), DNS names answered
+/// `NXDOMAIN` (at most [`MAX_SUMMARY_NAMES`], the rest counted in
+/// `other_dns_queries`), dropped IPv6 and other frames. Never content.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RefusedSummary {
+    /// Refused TCP attempts and dropped UDP datagrams, listed or not.
+    pub attempts: u64,
+    /// Distinct destinations, in order of first attempt.
+    pub destinations: Vec<RefusedDestination>,
+    /// Attempts to destinations not listed (beyond the limit).
+    pub other_attempts: u64,
+    /// DNS queries answered `NXDOMAIN`, listed or not.
+    pub dns_queries: u64,
+    /// Distinct refused names, in order of first query.
+    pub dns_names: Vec<RefusedName>,
+    /// Refused queries for names not listed (beyond the limit).
+    pub other_dns_queries: u64,
+    /// IPv6 frames dropped.
+    pub ipv6_dropped: u64,
+    /// Other frames dropped (other protocols, other hosts' frames, ARP for
+    /// other addresses).
+    pub other_dropped: u64,
+}
+
+impl RefusedSummary {
+    /// Counts `count` refused attempts to `destination`.
+    pub fn add_attempt(
+        &mut self,
+        destination: SocketAddrV4,
+        transport: Transport,
+        reason: DenyReason,
+        count: u64,
+        first_at: SystemTime,
+        last_at: SystemTime,
+    ) {
+        self.attempts += count;
+        if let Some(d) = self.destinations.iter_mut().find(|d| {
+            d.destination == destination && d.transport == transport && d.reason == reason
+        }) {
+            d.count += count;
+            d.first_at = d.first_at.min(first_at);
+            d.last_at = d.last_at.max(last_at);
+        } else if self.destinations.len() < MAX_SUMMARY_DESTINATIONS {
+            self.destinations.push(RefusedDestination {
+                destination,
+                transport,
+                reason,
+                count,
+                first_at,
+                last_at,
+            });
+        } else {
+            self.other_attempts += count;
+        }
+    }
+
+    /// Counts `count` refused queries for `name`.
+    pub fn add_dns(&mut self, name: &str, count: u64, first_at: SystemTime, last_at: SystemTime) {
+        self.dns_queries += count;
+        let name = dns::normalize(name);
+        if let Some(n) = self.dns_names.iter_mut().find(|n| n.name == name) {
+            n.count += count;
+            n.first_at = n.first_at.min(first_at);
+            n.last_at = n.last_at.max(last_at);
+        } else if self.dns_names.len() < MAX_SUMMARY_NAMES {
+            self.dns_names.push(RefusedName {
+                name,
+                count,
+                first_at,
+                last_at,
+            });
+        } else {
+            self.other_dns_queries += count;
+        }
+    }
+
+    /// Adds `other` (a later stack of the same run) to this summary.
+    pub fn merge(&mut self, other: &RefusedSummary) {
+        for d in &other.destinations {
+            self.add_attempt(
+                d.destination,
+                d.transport,
+                d.reason,
+                d.count,
+                d.first_at,
+                d.last_at,
+            );
+        }
+        self.attempts += other.other_attempts;
+        self.other_attempts += other.other_attempts;
+
+        for n in &other.dns_names {
+            self.add_dns(&n.name, n.count, n.first_at, n.last_at);
+        }
+        self.dns_queries += other.other_dns_queries;
+        self.other_dns_queries += other.other_dns_queries;
+        self.ipv6_dropped += other.ipv6_dropped;
+        self.other_dropped += other.other_dropped;
+    }
 }

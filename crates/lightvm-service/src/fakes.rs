@@ -943,6 +943,9 @@ pub struct FakeVmBackend {
     pub net_allowed: NetAllowed,
     /// ADR-0033: network records to report, injected by the test.
     pub net_records: Arc<Mutex<Vec<crate::engine::NetworkRecord>>>,
+    /// ADR-0033: summary of refused attempts reported for a run on the
+    /// endpoint allowlist, injected by the test.
+    pub net_refused: Arc<Mutex<Option<lightvm_proto::NetworkRefusedSummary>>>,
     /// Guest Tools of every run (`None`: Tools unavailable).
     pub guest_tools: Option<Arc<Mutex<FakeGuestTools>>>,
 }
@@ -989,6 +992,10 @@ pub struct FakeGuestTools {
     pub log: Vec<String>,
     /// Last transfer id handed out.
     pub next: u64,
+    /// Texts received by `type_text`, in order (the focused control).
+    pub typed: Vec<String>,
+    /// Latest clock check of the run, as the control channel reports it.
+    pub clock: Option<lightvm_proto::ToolsClockStatus>,
 }
 
 impl FakeGuestTools {
@@ -1005,6 +1012,11 @@ impl FakeGuestTools {
             return Err(crate::tool_transfers::channel_error(
                 std::io::ErrorKind::NotConnected.into(),
             ));
+        }
+        if let lightvm_tools::control::Command::TypeText { text } = command {
+            self.log.push("type_text".into());
+            self.typed.push(text);
+            return Ok(ToolReply::Ok);
         }
         let lightvm_tools::control::Command::File { request } = command else {
             self.log.push("other".into());
@@ -1269,6 +1281,11 @@ impl BackendPort for FakeVmBackend {
             .as_ref()
             .map(|t| t.lock().unwrap().generation)
     }
+    fn tools_clock(&self, _vm: VmId, _run: RunId) -> Option<lightvm_proto::ToolsClockStatus> {
+        self.guest_tools
+            .as_ref()
+            .and_then(|t| t.lock().unwrap().clock.clone())
+    }
     fn tools_reset(&mut self, _vm: VmId, _run: RunId) -> Result<(), PublicError> {
         let tools = self
             .guest_tools
@@ -1312,6 +1329,21 @@ impl BackendPort for FakeVmBackend {
     }
     fn take_network_records(&mut self) -> Vec<crate::engine::NetworkRecord> {
         std::mem::take(&mut *self.net_records.lock().unwrap())
+    }
+    fn network_refused(
+        &self,
+        vm_id: VmId,
+        run_id: RunId,
+    ) -> Option<lightvm_proto::NetworkRefusedSummary> {
+        let on_allowlist = matches!(
+            self.net_allowed.lock().unwrap().get(&vm_id),
+            Some((run, _)) if *run == run_id
+        );
+        if on_allowlist {
+            self.net_refused.lock().unwrap().clone()
+        } else {
+            None
+        }
     }
     fn set_start_disks(&mut self, vm_id: VmId, run_id: RunId, disks: StartDisks) {
         push(&self.calls, "vm_start_disks");

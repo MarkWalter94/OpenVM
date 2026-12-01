@@ -20,8 +20,9 @@ use crate::{DNS_IP, GATEWAY_IP, GATEWAY_MAC, GUEST_IP};
 /// Why a frame is not handed to the stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Dropped {
-    /// UDP other than DHCP and DNS to the stack.
-    Udp,
+    /// UDP other than DHCP and DNS to the stack, with its destination when
+    /// the datagram could be parsed.
+    Udp(Option<SocketAddrV4>),
     /// IPv6.
     Ipv6,
     /// TCP SYN to an address that is not the stack's.
@@ -112,7 +113,7 @@ fn classify_ipv4(payload: &[u8], src_mac: [u8; 6], is_owned: &dyn Fn(Ipv4Addr) -
     match ip.next_header {
         IpProtocol::Udp => {
             let Ok(u) = UdpPacket::new_checked(body) else {
-                return Class::Drop(Dropped::Udp);
+                return Class::Drop(Dropped::Udp(None));
             };
             let Ok(repr) = UdpRepr::parse(
                 &u,
@@ -120,7 +121,7 @@ fn classify_ipv4(payload: &[u8], src_mac: [u8; 6], is_owned: &dyn Fn(Ipv4Addr) -
                 &IpAddress::Ipv4(ip.dst_addr),
                 &caps,
             ) else {
-                return Class::Drop(Dropped::Udp);
+                return Class::Drop(Dropped::Udp(None));
             };
             if repr.dst_port == 67
                 && repr.src_port == 68
@@ -136,7 +137,10 @@ fn classify_ipv4(payload: &[u8], src_mac: [u8; 6], is_owned: &dyn Fn(Ipv4Addr) -
                     src: SocketAddrV4::new(ip.src_addr, repr.src_port),
                 }
             } else {
-                Class::Drop(Dropped::Udp)
+                Class::Drop(Dropped::Udp(Some(SocketAddrV4::new(
+                    ip.dst_addr,
+                    repr.dst_port,
+                ))))
             }
         }
         _ if ip.src_addr != GUEST_IP => Class::Drop(Dropped::Other),
@@ -370,7 +374,13 @@ pub(crate) mod tests {
         let dns = udp_from_guest(g, SocketAddrV4::new(DNS_IP, 53), b"q");
         assert!(matches!(classify(&dns, &owned()), Class::Dns { .. }));
         let other_dns = udp_from_guest(g, SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53), b"q");
-        assert_eq!(classify(&other_dns, &owned()), Class::Drop(Dropped::Udp));
+        assert_eq!(
+            classify(&other_dns, &owned()),
+            Class::Drop(Dropped::Udp(Some(SocketAddrV4::new(
+                Ipv4Addr::new(8, 8, 8, 8),
+                53
+            ))))
+        );
         let dhcp = udp_from_guest(
             SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 68),
             SocketAddrV4::new(Ipv4Addr::BROADCAST, 67),

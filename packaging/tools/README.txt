@@ -6,7 +6,8 @@ startup. An administrator can additionally enable the guest WebClient service
 and its large-file limit. No host driver is installed.
 Linux: run sh INSTALL.SH in the graphical guest session. Python 3 is required;
 clipboard needs wl-clipboard or xclip (plus Pillow for images), accessibility
-needs python3-pyatspi.
+needs python3-pyatspi, typing Unicode text needs xdotool (X11) or wtype
+(Wayland).
 At login Tools can request read-only mounting of their labelled optical CD
 through the desktop's UDisks2 service (gdbus). This uses the guest user's
 existing permission, without an administrator prompt. Other disks are not
@@ -41,6 +42,17 @@ on Windows, with a deadline up to 1 hour (3600000 ms, default 30 s) and capture
 limited to the first 2048 bytes per stream; later output is drained and
 discarded. No graphical terminal is required.
 Update the installed guest component to use this channel.
+
+Unicode typing (MCP vm_guest_type_text, ui.act) sends up to 4096 characters
+to the focused control independently of the keyboard layout (Windows:
+SendInput Unicode events; Linux: xdotool or wtype). Non-Unicode Windows
+programs show characters outside their code page as '?'.
+
+Clock sync (VM setting, on by default): after each Tools connection and
+every 10 minutes the supervisor sends its UTC time; Tools set the guest
+clock when it is more than 2 s off and report the drift. Setting the clock
+needs SeSystemtimePrivilege on Windows (a UAC-filtered or standard user
+lacks it) or root on Linux; otherwise the drift is reported as clock_denied.
 
 Files are streamed with exact size/SHA-256 validation. Guest inbox uploads are
 create-only unless the request asks to replace: an existing name is refused

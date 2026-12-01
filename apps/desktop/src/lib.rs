@@ -4778,6 +4778,7 @@ mod revert_flow_tests {
             snapshots: Default::default(),
             start: Default::default(),
             vcpu_halt: None,
+            network_refused: None,
         }
     }
 

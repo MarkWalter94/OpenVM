@@ -764,3 +764,164 @@ fn validation_messages_name_the_limit() {
             && Command::try_from(lightvm_proto::ToolCall::FileAbort { transfer: None }).is_err()
     );
 }
+
+fn now_ms() -> i64 {
+    lightvm_proto::UtcTimestamp::now().as_unix_millis()
+}
+
+#[test]
+fn clock_sync_follows_each_connection_and_reports_the_drift() {
+    let (server, _gate, hello) = setup();
+    assert!(server.clock_status().is_none());
+    server.set_clock_sync(true);
+    let mut stream = connect(&server, &hello);
+    // The first request of a new connection is the clock check, sent by
+    // the worker without any caller.
+    let request: Request = protocol::read(&mut stream).unwrap().unwrap();
+    let Command::ClockSet {
+        unix_ms,
+        threshold_ms,
+    } = request.command
+    else {
+        panic!("{:?}", request.command)
+    };
+    assert_eq!(threshold_ms, lightvm_proto::TOOL_CLOCK_THRESHOLD_MS);
+    assert!((unix_ms - now_ms()).abs() < 2000, "{unix_ms}");
+    protocol::write(
+        &mut stream,
+        &Response {
+            id: request.id,
+            reply: Reply::Clock {
+                drift_ms: -90_000,
+                set: true,
+                code: None,
+            },
+        },
+    )
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        if let Some(s) = server.clock_status() {
+            break s;
+        }
+        assert!(Instant::now() < until, "no clock status");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.drift_ms, Some(-90_000));
+    assert!(status.corrected && status.error.is_none());
+    // Caller requests keep working on the same connection afterwards.
+    let guest = std::thread::spawn(move || {
+        let request: Request = protocol::read(&mut stream).unwrap().unwrap();
+        assert!(matches!(request.command, Command::ClipboardRead));
+        protocol::write(
+            &mut stream,
+            &Response {
+                id: request.id,
+                reply: Reply::Clipboard { text: "ok".into() },
+            },
+        )
+        .unwrap();
+        stream
+    });
+    assert!(matches!(
+        server.call(Command::ClipboardRead).unwrap(),
+        Reply::Clipboard { .. }
+    ));
+    drop(guest.join().unwrap());
+    // A refused correction still reports the drift; an old guest answers
+    // `unsupported`. Both stay on the connection.
+    let mut stream = connect(&server, &hello);
+    let request: Request = protocol::read(&mut stream).unwrap().unwrap();
+    assert!(matches!(request.command, Command::ClockSet { .. }));
+    protocol::write(
+        &mut stream,
+        &Response {
+            id: request.id,
+            reply: Reply::Clock {
+                drift_ms: 5000,
+                set: false,
+                code: Some("clock_denied".into()),
+            },
+        },
+    )
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    while server.clock_status().and_then(|s| s.error).as_deref() != Some("clock_denied") {
+        assert!(Instant::now() < until, "{:?}", server.clock_status());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(server.clock_status().unwrap().drift_ms, Some(5000));
+    assert!(server.connected());
+}
+
+#[test]
+fn clock_sync_is_off_unless_enabled_and_never_an_agent_call() {
+    let (server, _gate, hello) = setup();
+    let mut stream = connect(&server, &hello);
+    let guest = std::thread::spawn(move || {
+        let request: Request = protocol::read(&mut stream).unwrap().unwrap();
+        // No clock check: the first request is the caller's.
+        assert!(matches!(request.command, Command::ClipboardRead));
+        protocol::write(
+            &mut stream,
+            &Response {
+                id: request.id,
+                reply: Reply::Clipboard { text: "ok".into() },
+            },
+        )
+        .unwrap();
+    });
+    server.call(Command::ClipboardRead).unwrap();
+    guest.join().unwrap();
+    assert!(server.clock_status().is_none());
+    let clock = Command::ClockSet {
+        unix_ms: 1,
+        threshold_ms: 2000,
+    };
+    assert_eq!(format!("{clock:?}"), "ClockSet");
+    let json = serde_json::to_value(Command::ClockSet {
+        unix_ms: 1_798_761_599_000,
+        threshold_ms: 2000,
+    })
+    .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"op": "clock_set", "unix_ms": 1_798_761_599_000_i64, "threshold_ms": 2000})
+    );
+}
+
+#[test]
+fn type_text_needs_ui_act_and_is_bounded_before_sending() {
+    let (server, gate, hello) = setup();
+    let mut stream = connect(&server, &hello);
+    let command = Command::TypeText {
+        text: "secret text".into(),
+    };
+    assert!(!format!("{command:?}").contains("secret"));
+    assert_eq!(
+        server.call(command.clone()).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    for text in [String::new(), "a".repeat(4097), "a\u{7}".into()] {
+        let e = Command::TypeText { text }.validate().unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+    }
+    gate.replace(Grant {
+        features: [Feature::UiInspect, Feature::UiAct].into(),
+        ..Default::default()
+    });
+    let guest = std::thread::spawn(move || {
+        let request: Request = protocol::read(&mut stream).unwrap().unwrap();
+        assert!(matches!(&request.command, Command::TypeText { text } if text == "secret text"));
+        protocol::write(
+            &mut stream,
+            &Response {
+                id: request.id,
+                reply: Reply::Ok,
+            },
+        )
+        .unwrap();
+    });
+    assert_eq!(server.call(command).unwrap(), Reply::Ok);
+    guest.join().unwrap();
+}

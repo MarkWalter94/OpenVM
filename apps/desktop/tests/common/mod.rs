@@ -156,6 +156,7 @@ pub(crate) fn vm(n: u8, name: &str, state: VmState) -> VmSummary {
         snapshots: Default::default(),
         start: Default::default(),
         vcpu_halt: None,
+        network_refused: None,
     }
 }
 

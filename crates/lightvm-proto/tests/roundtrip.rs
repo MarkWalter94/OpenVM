@@ -282,6 +282,7 @@ fn network_endpoint_validation() {
         host: host.into(),
         port,
         virtual_ip: Ipv4Addr::from(ip),
+        aliases: Vec::new(),
     };
     let good = vec![
         ep("sql.lan", "sqlserver.corp.example", 1433, [10, 0, 2, 100]),
@@ -347,6 +348,117 @@ fn network_endpoint_validation() {
             "{b:?}"
         );
     }
+}
+
+#[test]
+fn network_endpoint_aliases() {
+    use std::net::Ipv4Addr;
+    let ep = |name: &str, aliases: &[&str], last: u8| NetworkEndpoint {
+        name: name.into(),
+        host: "127.0.0.1".into(),
+        port: 14330,
+        virtual_ip: Ipv4Addr::new(10, 0, 2, last),
+        aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+    };
+    let mode = NetworkProfile::Endpoints;
+    let good = vec![
+        ep("sqlhost", &["PC-MORTALI", "sqlalias.corp"], 100),
+        ep("wcf", &[], 101),
+    ];
+    validate_network(mode, &good).unwrap();
+    assert_eq!(
+        good[0].guest_names().collect::<Vec<_>>(),
+        ["sqlhost", "pc-mortali", "sqlalias.corp"]
+    );
+    // Additive field: absent when empty, older JSON without it accepted.
+    let v = serde_json::to_value(&good[1]).unwrap();
+    assert!(v.get("aliases").is_none(), "{v}");
+    assert_eq!(
+        serde_json::from_value::<NetworkEndpoint>(v).unwrap(),
+        good[1]
+    );
+    let v = serde_json::to_value(&good[0]).unwrap();
+    assert_eq!(v["aliases"], json!(["PC-MORTALI", "sqlalias.corp"]));
+    let nine = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    for bad in [
+        vec![ep("sql", &["*.lan"], 100)],
+        vec![ep("sql", &["bad name"], 100)],
+        vec![ep("sql", &["under_score"], 100)],
+        vec![ep("sql", &["10.0.2.5"], 100)],
+        vec![ep("sql", &["x.lightvm.internal"], 100)],
+        vec![ep("sql", &[""], 100)],
+        // Unique among the names and aliases of the VM, without regard to case.
+        vec![ep("sql", &["SQL"], 100)],
+        vec![ep("sql", &["a", "A."], 100)],
+        vec![ep("sql", &["wcf"], 100), ep("WCF", &[], 101)],
+        vec![ep("sql", &["x"], 100), ep("wcf", &["X"], 101)],
+        vec![ep("sql", &nine, 100)],
+    ] {
+        let e = validate_network(mode, &bad).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgument, "{bad:?}");
+    }
+    let e = validate_network(mode, &[ep("sql", &nine, 100)]).unwrap_err();
+    assert!(e.message.contains("at most 8 aliases"), "{}", e.message);
+    let e = validate_network(mode, &[ep("sql", &["x"], 100), ep("wcf", &["X"], 101)]).unwrap_err();
+    assert!(
+        e.message.contains("alias `X` of endpoint `wcf` repeated"),
+        "{}",
+        e.message
+    );
+    // Filtered Internet keeps exact names: no aliases.
+    let mut web = ep("www.example.com", &["web"], 100);
+    web.host = "www.example.com".into();
+    web.port = 443;
+    assert!(validate_network(NetworkProfile::FilteredInternet, &[web]).is_err());
+}
+
+#[test]
+fn refused_summary_text_and_roundtrip() {
+    let at = UtcTimestamp::from_unix_millis(1_000).unwrap();
+    let mut s = NetworkRefusedSummary {
+        attempts: 3,
+        destinations: vec![RefusedDestination {
+            ip: std::net::Ipv4Addr::new(10, 0, 2, 50),
+            port: 445,
+            transport: NetTransport::Tcp,
+            reason: "not_an_endpoint".into(),
+            count: 3,
+            first_at: at,
+            last_at: at,
+        }],
+        dns_queries: 1,
+        dns_names: vec![RefusedDnsName {
+            name: "wpad.lightvm.internal".into(),
+            count: 1,
+            first_at: at,
+            last_at: at,
+        }],
+        ..NetworkRefusedSummary::default()
+    };
+    rt(&s);
+    assert_eq!(
+        s.text(),
+        "3 refused attempts to 1 destination, 1 refused DNS query"
+    );
+    s.other_attempts = 2;
+    assert!(
+        s.text().contains("more than 1 destinations"),
+        "{}",
+        s.text()
+    );
+    let v = serde_json::to_value(&s).unwrap();
+    assert_eq!(v["destinations"][0]["transport"], json!("tcp"));
+    let audit = NetworkAudit {
+        refused: Some(s),
+        ..NetworkAudit::default()
+    };
+    rt(&audit);
+    assert!(
+        serde_json::to_value(NetworkAudit::default())
+            .unwrap()
+            .get("refused")
+            .is_none()
+    );
 }
 
 #[test]
