@@ -390,3 +390,88 @@ fn invalid_configurations_are_refused() {
     eps[0].port = 0;
     assert!(NetStack::start(NetConfig::new(eps), link, []).is_err());
 }
+
+fn timed_config(sql: SocketAddr, timeout: Duration, keep_alive: Duration) -> NetConfig {
+    NetConfig {
+        guest_timeout: timeout,
+        guest_keep_alive: keep_alive,
+        ..NetConfig::new(endpoints(sql, sql))
+    }
+}
+
+fn ping(g: &mut Guest, h: SocketHandle, text: &str) {
+    g.send_all(h, format!("{text}\n").as_bytes());
+    let expect = format!("ECHO 1 {text}\n");
+    assert_eq!(g.recv_exact(h, expect.len()), expect.as_bytes());
+}
+
+#[test]
+fn idle_connection_outlives_guest_timeout_with_keep_alive() {
+    let (sql, _) = line_server();
+    let timeout = Duration::from_secs(1);
+    let (stack, mut g) = start(
+        timed_config(sql, timeout, Duration::from_millis(200)),
+        &["sql.lan"],
+    );
+    g.configure();
+    let h = g.connect(VIP_SQL, 1433);
+    g.established(h);
+    ping(&mut g, h, "before");
+    // Idle for three times the timeout; the guest keeps polling, so it
+    // answers the keep-alive probes.
+    g.idle(timeout * 3);
+    assert_eq!(g.tcp(h).state(), tcp::State::Established);
+    ping(&mut g, h, "after");
+    assert_eq!(g.tcp(h).state(), tcp::State::Established);
+    assert!(connections(&stack.take_records()).is_empty());
+    assert_eq!(stack.stats().open_connections, 1);
+}
+
+#[test]
+fn silent_guest_is_aborted_and_receives_the_reset() {
+    let (sql, _) = line_server();
+    let timeout = Duration::from_secs(1);
+    let (stack, mut g) = start(
+        timed_config(sql, timeout, Duration::from_millis(200)),
+        &["sql.lan"],
+    );
+    g.configure();
+    let h = g.connect(VIP_SQL, 1433);
+    g.established(h);
+    ping(&mut g, h, "hello");
+    // The guest vanishes: no polling, so no ACK for the probes.
+    std::thread::sleep(timeout * 2);
+    g.until("reset", |g| g.tcp(h).state() == tcp::State::Closed);
+    let recs = wait_records(&stack, 1);
+    let c = connections(&recs);
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].outcome, ConnOutcome::ResetByGuest);
+    assert_eq!(stack.stats().open_connections, 0);
+}
+
+#[test]
+#[ignore = "takes ~70 s: ARP entry must expire"]
+fn reset_of_a_silent_guest_survives_an_expired_arp_entry() {
+    let (sql, _) = line_server();
+    // The first probe (64 s) and the abort (65 s) both find the neighbor
+    // entry (60 s lifetime) expired, so nothing reaches the guest but ARP
+    // requests: the RST must wait for the ARP answer.
+    let (stack, mut g) = start(
+        timed_config(sql, Duration::from_secs(65), Duration::from_secs(64)),
+        &["sql.lan"],
+    );
+    g.configure();
+    let h = g.connect(VIP_SQL, 1433);
+    g.established(h);
+    ping(&mut g, h, "hello");
+    // Let the guest acknowledge the reply: nothing may be left in flight,
+    // or the stack's retransmissions would provoke the reset by themselves.
+    g.idle(Duration::from_millis(300));
+    // Silent past the timeout, but back within the RST grace period.
+    std::thread::sleep(Duration::from_secs(67));
+    assert_eq!(g.tcp(h).state(), tcp::State::Established);
+    g.until("reset", |g| g.tcp(h).state() == tcp::State::Closed);
+    let recs = wait_records(&stack, 1);
+    assert_eq!(connections(&recs).len(), 1);
+    assert_eq!(stack.stats().open_connections, 0);
+}

@@ -15,6 +15,7 @@
 #include <uiautomation.h>
 #include <stdint.h>
 #include "json.h"
+#include "backoff.h"
 
 /* SHA-256 is available from the RSA/AES provider on XP SP3 even though
    newer SDK headers gate this identifier on the Vista target macro. */
@@ -99,6 +100,7 @@ static int channel_connect(Channel *c,int control){
     jtext(&out,",\"run\":");jquote(&out,bootstrap.run);jtext(&out,",\"credential\":");
     jquote(&out,control?bootstrap.control_credential:bootstrap.credential);jtext(&out,"}");
     {int sent=frame_send(c,&out);SecureZeroMemory(hello,sizeof(hello));if(!sent||!frame_receive(c)||jnumber(&c->doc,jget(&c->doc,0,"version"),0)!=1){channel_close(c);return 0;}}
+    socket_keepalive(c->socket);
     if(control){timeout=0;setsockopt(c->socket,SOL_SOCKET,SO_RCVTIMEO,(const char *)&timeout,sizeof(timeout));}
     return 1;
 }
@@ -350,12 +352,13 @@ static void flush_guest(JOut *out){
 }
 
 static DWORD WINAPI control_thread(void *unused){
-    Channel c;unsigned i;(void)unused;if(!channel_init(&c))return 1;
+    Channel c;unsigned i;DWORD delay=0;(void)unused;if(!channel_init(&c))return 1;
     InitializeCriticalSection(&execution.lock);
     CoInitializeEx(NULL,COINIT_MULTITHREADED);
     if(SUCCEEDED(CoCreateInstance(&CLSID_CUIAutomation,NULL,CLSCTX_INPROC_SERVER,&IID_IUIAutomation,(void **)&automation))&&automation)IUIAutomation_get_ControlViewWalker(automation,&walker);
     while(InterlockedCompareExchange(&running,1,1)){
-        if(!channel_connect(&c,1)){Sleep(1000);continue;}
+        if(!channel_connect(&c,1)){delay=reconnect_delay(delay);Sleep(delay);continue;}
+        delay=0;
         while(frame_receive(&c)){
             JOut out;int command=jget(&c.doc,0,"command"),op=jget(&c.doc,command,"op");uint64_t id=jnumber(&c.doc,jget(&c.doc,0,"id"),0);size_t reply_start;
             jout(&out,c.output,FRAME);jtext(&out,"{\"id\":");juint(&out,id);jtext(&out,",\"reply\":");reply_start=out.length;

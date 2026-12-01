@@ -24,6 +24,8 @@ features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Netwo
 
 [dev-dependencies]
 smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-dhcpv4"] }
+# Production host side of the Tools control channel (end-to-end reconnect test).
+lightvm-tools = { path = "../lightvm-tools" }
 
 [lints]
 workspace = true

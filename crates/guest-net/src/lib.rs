@@ -72,6 +72,10 @@ pub const LEASE_SECONDS: u32 = 86_400;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 /// Default host connection timeout.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default time of silence after which a guest connection is aborted.
+pub const DEFAULT_GUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Default interval of the keep-alive probes on an idle guest connection.
+pub const DEFAULT_GUEST_KEEP_ALIVE: Duration = Duration::from_secs(30);
 /// Refused attempts reported individually per stack (later ones are only
 /// counted in [`NetStats::refused`]).
 pub const MAX_DENIED_RECORDS: usize = 256;
@@ -130,6 +134,13 @@ pub struct NetConfig {
     pub max_bytes_per_second: Option<u64>,
     /// Timeout of the host connection.
     pub connect_timeout: Duration,
+    /// A guest connection from which nothing (data, ACK, probe answer) has
+    /// been heard for this long is aborted (RST).
+    pub guest_timeout: Duration,
+    /// Interval of the keep-alive probes sent to the guest on an otherwise
+    /// idle connection; an idle but alive guest answers them and keeps the
+    /// connection open. Must be shorter than [`NetConfig::guest_timeout`].
+    pub guest_keep_alive: Duration,
 }
 
 impl NetConfig {
@@ -143,6 +154,8 @@ impl NetConfig {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_bytes_per_second: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            guest_timeout: DEFAULT_GUEST_TIMEOUT,
+            guest_keep_alive: DEFAULT_GUEST_KEEP_ALIVE,
         }
     }
 
@@ -171,6 +184,12 @@ impl NetConfig {
         }
         if self.max_connections == 0 {
             return Err("max_connections is 0".into());
+        }
+        if self.guest_timeout.is_zero() || self.guest_keep_alive.is_zero() {
+            return Err("guest_timeout and guest_keep_alive must not be 0".into());
+        }
+        if self.guest_keep_alive >= self.guest_timeout {
+            return Err("guest_keep_alive must be shorter than guest_timeout".into());
         }
         Ok(())
     }

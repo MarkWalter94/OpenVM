@@ -29,8 +29,9 @@ const SOCKET_TX: usize = 128 * 1024;
 const CHUNK: usize = 32 * 1024;
 /// Chunks queued per direction between the stack and a host connection.
 const HOST_QUEUE: usize = 4;
-/// A guest connection that stops acknowledging for this long is aborted.
-const GUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long an aborted guest socket may wait for its RST to leave (it can
+/// be held back by a pending ARP lookup) before it is reaped anyway.
+const RST_GRACE: Duration = Duration::from_secs(5);
 /// Longest sleep of the loop (safety net; it is woken by frames, host data
 /// and commands).
 const MAX_SLEEP: Duration = Duration::from_millis(50);
@@ -298,6 +299,9 @@ struct Conn {
     outcome: Option<ConnOutcome>,
     /// Counted in `open_connections`.
     counted: bool,
+    /// Set when the socket was seen `Closed` with its RST still unsent;
+    /// the socket is reaped at the latest at this instant.
+    rst_deadline: Option<Instant>,
 }
 
 /// Token bucket shared by every connection, both directions.
@@ -549,7 +553,11 @@ impl Stack {
     }
 
     fn live_connections(&self) -> usize {
-        self.conns.iter().filter(|c| c.outcome.is_none()).count()
+        // A socket waiting for its RST to leave is already over.
+        self.conns
+            .iter()
+            .filter(|c| c.outcome.is_none() && c.rst_deadline.is_none())
+            .count()
     }
 
     /// A SYN to one of the stack's addresses: creates the listener that
@@ -564,11 +572,12 @@ impl Stack {
             return;
         };
         // A retransmitted SYN of a connection already being set up.
-        if self
-            .conns
-            .iter()
-            .any(|c| c.ep == ep && c.guest_port == src_port && c.outcome.is_none())
-        {
+        if self.conns.iter().any(|c| {
+            c.ep == ep
+                && c.guest_port == src_port
+                && c.outcome.is_none()
+                && c.rst_deadline.is_none()
+        }) {
             return;
         }
         if !self.allowed.contains(&self.names[ep]) {
@@ -584,8 +593,15 @@ impl Stack {
             tcp::SocketBuffer::new(vec![0u8; SOCKET_TX]),
         );
         s.set_nagle_enabled(false);
-        s.set_timeout(Some(smoltcp::time::Duration::from_secs(
-            GUEST_TIMEOUT.as_secs(),
+        // smoltcp measures the timeout from the last segment received from
+        // the guest, even when nothing is in flight: without keep-alive an
+        // idle but healthy connection would be aborted. The probes make an
+        // alive guest answer; only a vanished one stays silent.
+        s.set_timeout(Some(smoltcp::time::Duration::from_micros(
+            u64::try_from(self.cfg.guest_timeout.as_micros()).unwrap_or(u64::MAX),
+        )));
+        s.set_keep_alive(Some(smoltcp::time::Duration::from_micros(
+            u64::try_from(self.cfg.guest_keep_alive.as_micros()).unwrap_or(u64::MAX),
         )));
         if s.listen(IpListenEndpoint {
             addr: Some(IpAddress::Ipv4(*dst.ip())),
@@ -613,6 +629,7 @@ impl Stack {
             bytes_to_guest: 0,
             outcome: None,
             counted: false,
+            rst_deadline: None,
         });
     }
 
@@ -815,12 +832,22 @@ impl Stack {
         // retain its slot, task or host connection.
         let mut i = 0;
         while i < self.conns.len() {
-            let c = &self.conns[i];
-            let state = self.sockets.get::<tcp::Socket<'_>>(c.handle).state();
-            let finished = matches!(
+            let s = self.sockets.get::<tcp::Socket<'_>>(self.conns[i].handle);
+            let state = s.state();
+            // A `Closed` socket that still has a remote endpoint has not
+            // emitted its RST yet (e.g. the ARP entry expired and smoltcp
+            // retries on the next poll): keep it, within a grace period.
+            let rst_pending = state == tcp::State::Closed && s.remote_endpoint().is_some();
+            let mut finished = matches!(
                 state,
                 tcp::State::Listen | tcp::State::Closed | tcp::State::TimeWait
             );
+            if finished && rst_pending {
+                let deadline = *self.conns[i]
+                    .rst_deadline
+                    .get_or_insert_with(|| Instant::now() + RST_GRACE);
+                finished = Instant::now() >= deadline;
+            }
             if finished {
                 let c = self.conns.swap_remove(i);
                 self.finish(c, state);
