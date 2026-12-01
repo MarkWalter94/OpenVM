@@ -5,8 +5,9 @@
 - Origin: a day of agent-driven work in an imported Windows Vista x86 guest
   (VB6 builds, an application against SQL Server through the endpoint
   allowlist, about 40 GUI scenarios)
-- Status: **implemented and verified in test**; real guest re-run and the
-  i686 Tools package open
+- Status: **implemented, verified in test and on the real Vista x86 guest**;
+  `cmd` redirection to a mapped share stays unreliable on Vista (client
+  race, see below)
 
 ## Problems reported
 
@@ -89,12 +90,74 @@ GNU toolchain, 2 build jobs, no QEMU:
 - `test_guest.py` (18) and `test_exec.py` (6) pass under Python 3.14.4 in
   WSL Ubuntu (they are Linux tests: `O_DIRECTORY`, `/bin/sh`).
 
+## Real guest re-run (Vista x86)
+
+Guest: the imported **Vista VB6** VM (Windows Vista Business SP2 x86, 2 vCPU,
+2 GiB, WHPX), lab catalog `lab/vista-vb6-20261020`, supervisor built from
+this tree with the GNU toolchain, a writable test share `r611` added for the
+run and removed afterwards. Everything was driven through the user IPC
+channel; the console was used only to install Tools.
+
+Findings and fixes made during the run (both in TOOLS.EXE; the commit change
+also in TOOLS.PY):
+
+- **Writes to the mapped drive failed** with "the specified network name is
+  no longer available". A diagnostic build logging every WebDAV request
+  showed the redirector stopping after `LOCK`: TOOLS.EXE answered LOCK,
+  PROPPATCH and UNLOCK without reading their XML body and then closed the
+  socket, which sends a reset and can destroy the reply. Every request body
+  other than PUT is now read (at most 64 KiB) before the reply, and the
+  connection is closed in order (send FIN, drain, close).
+- **The commit of a 20 MB upload timed out** (`tools_timeout`) and the
+  control channel was dropped: `FlushFileBuffers` on an emulated disk took
+  more than the 5 s file RPC deadline. This is the likely cause of the
+  "10 MB upload never appeared" report. Commit no longer forces the file to
+  disk: the hash is already computed while writing, the rename publishes
+  it, and the guest flush before a snapshot makes it durable.
+
+Observed with the corrected TOOLS.EXE (installed from the inbox over the
+running Tools):
+
+| Check | Result |
+| --- | --- |
+| Install from the Tools CD over a running Tools | connected about 3 s after the installer |
+| Share mapping | `r611` on Y: (Z: held by a stale VMware mapping, so the next free letter was used) |
+| Remap after `net use Y: /delete` | back after 6 s |
+| Share after 2 min idle | `dir`, `type` and `copy` immediate |
+| `copy` and `xcopy` to the share, small files | 10/10 correct |
+| VBScript `CreateTextFile` create and overwrite | 12/12 correct |
+| `copy` of 20 MB host → guest and back | about 9 s each way, SHA-256 identical |
+| Inbox upload 20 MB, 64 KiB chunks | 4.7 s (4.3 MB/s), receipt `verified: true` |
+| Same name without `replace` | `state_conflict`, reason `already_exists`, before `begin` |
+| `file_abort` | 3 open uploads closed; a later write gets `not_found` with an explanation |
+| `tools_reset` | guest reconnected after 2 s |
+| `exec` of 132 s | exit 0, not timed out |
+| `reset_by_guest` | none from Tools after its last restart, including the idle periods |
+| Graceful VM stop | 4.8 s |
+
+Limits found:
+
+- `cmd` redirection (`echo text> Y:\file`) to the mapped drive leaves the
+  file empty most of the time, also on new names: the redirector sends the
+  final PUT with `Content-Length: 0` although the HTTP sequence is the same
+  as in the successful cases. Programs that write through the usual file
+  APIs (VBScript, `copy`, `xcopy`) were not affected. Workaround: write
+  locally and `copy`, or use inbox/outbox.
+- Without `LOCK` (DAV class 1 only) Vista refuses every write on the share,
+  so the class 2 emulation stays.
+- 16 KiB chunks sent as fast as possible reach the IPC request rate limit
+  after about 2 MB; the error says "retry in 0 ms" but is marked not
+  retryable.
+- A staging file `.lightvm-transfer-*` of an upload begun by a Tools process
+  that was then killed stays in the inbox; Tools does not clean it at start.
+- Before the update, the October lab TOOLS.EXE installed in the guest was
+  running but never connected to this supervisor; it was replaced, not
+  investigated.
+
 ## Not verified
 
-- A real guest: Vista WebClient drive mapping and re-mapping, Mini-Redirector
-  acceptance of the PROPFIND properties, concurrent WebDAV connections,
-  the single-instance mutex on XP, 64 KiB chunks against a real TOOLS.EXE,
-  installation of the new package over the running Tools.
+- The single-instance mutex and drive mapping on XP; the Tools package on
+  a Linux guest after the commit change (TOOLS.PY unit tests only).
 - The supervisor still serves one Tools RPC at a time; with a hung guest a
   begin or commit can take about 8 s.
 - Resume after a disconnect: an upload must start again.

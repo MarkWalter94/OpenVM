@@ -32,6 +32,8 @@
 /* A host operation such as a large commit can outlast the connect deadline. */
 #define FILE_REPLY_TIMEOUT 120000
 #define HTTP_WORKERS 16
+/* Largest body accepted on a WebDAV request other than PUT (LOCK, PROPPATCH). */
+#define DAV_MAX_BODY (64u * 1024u)
 
 /* Freestanding support; -fno-builtin prevents recursive compiler lowering. */
 void *memcpy(void *dst, const void *src, size_t n) { unsigned char *d=dst; const unsigned char *s=src; size_t i; for(i=0;i<n;++i)d[i]=s[i]; return dst; }
@@ -317,7 +319,11 @@ static void guest_file(JOut *out,JDoc *doc,int request){
             if(!CryptGetHashParam(t->hash,HP_HASHVAL,digest,&n,0)||n!=32){transfer_cancel(t);goto bad;}
             hex_encode(digest,32,expected);
             if(!equal(expected,t->digest)){transfer_cancel(t);error_reply(out,"checksum_mismatch");goto done;}
-            if(!FlushFileBuffers(t->file)){transfer_cancel(t);goto bad;}
+            /* No FlushFileBuffers here: forcing a large file to an emulated
+               disk outlasts the host's per-call deadline (20 MB took over
+               5 s on Vista), which drops the control channel. The file is
+               complete and visible once renamed; the Flush command makes it
+               durable before a snapshot. */
             CloseHandle(t->file);t->file=NULL;
             /* Create-only unless the host asked to replace; both are atomic
                renames in the same directory (MoveFileExW exists on XP). */
@@ -471,6 +477,15 @@ static void http_request(SOCKET socket){
     header[used]=0;if(used>=32768)goto done;
     while(header[i]&&header[i]!=' '&&j<15)method[j++]=header[i++];method[j]=0;if(header[i++]!=' ')goto done;
     j=0;while(header[i]&&header[i]!=' '&&j<4096)url[j++]=header[i++];url[j]=0;if(header[i]!=' '||!request_path(url,share,parts,&count))goto denied;
+    /* Only PUT consumes its body. Every other request body (LOCK and
+       PROPPATCH XML) is read here: closing a socket with unread data sends
+       a reset, and the Vista redirector then drops the reply and fails the
+       open with "network name no longer available". */
+    if(!equal(method,"PUT")){char value[32];uint64_t length=0;
+        if(header_value(header,"Content-Length",value,sizeof(value)))length=decimal(value,UINT64_MAX);
+        if(length>DAV_MAX_BODY)goto denied;
+        while(length){DWORD bytes=(DWORD)(length>FRAME?FRAME:length);if(!io_all(socket,body,bytes,0))goto done;length-=bytes;}
+    }
     if(equal(method,"OPTIONS")){const char response[]="HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\nDAV: 1,2\r\nAllow: OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE, MOVE, LOCK, UNLOCK, PROPPATCH\r\n\r\n";io_all(socket,(char *)response,sizeof(response)-1,1);goto done;}
     EnterCriticalSection(&file_lock);
     if(equal(method,"PROPFIND")){
@@ -671,9 +686,17 @@ done:release(source,PATH_CAP*sizeof(WCHAR));release(folder,PATH_CAP*sizeof(WCHAR
 }
 
 static volatile LONG http_active;
+/* Orderly close: send FIN, then read whatever the client still sends until
+   it closes too (bounded), so the reply is never cut by a reset. */
+static void http_close(SOCKET client){
+    char sink[512];DWORD wait=2000;unsigned rounds=0;
+    shutdown(client,SD_SEND);setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,(const char *)&wait,sizeof(wait));
+    while(rounds++<256&&recv(client,sink,sizeof(sink),0)>0){}
+    closesocket(client);
+}
 static DWORD WINAPI http_thread(void *argument){
     SOCKET client=(SOCKET)(UINT_PTR)argument;
-    http_request(client);shutdown(client,SD_BOTH);closesocket(client);InterlockedDecrement(&http_active);return 0;
+    http_request(client);http_close(client);InterlockedDecrement(&http_active);return 0;
 }
 
 void mainCRTStartup(void){

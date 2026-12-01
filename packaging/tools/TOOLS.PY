@@ -182,7 +182,10 @@ class GuestFiles:
                     pass
 
     def publish(self, item):
-        os.fsync(item["file"])
+        # No fsync: forcing a large file to an emulated disk can outlast the
+        # host's per-call deadline, which drops the control channel. The
+        # file is complete and visible once published; the flush command
+        # makes it durable before a snapshot.
         os.close(item["file"])
         item["file"] = None
         try:
@@ -195,10 +198,6 @@ class GuestFiles:
             raise FileError("already_exists")
         if item["replace"]:
             item["stage"] = None
-        try:
-            os.fsync(item["parent"])
-        except OSError:
-            pass
 
     def clear(self):
         for transfer in list(self.transfers):

@@ -131,13 +131,13 @@ Items from a day of agent-driven work in an imported Windows Vista guest. Fixed 
 
 | # | Item | Status |
 | --- | --- | --- |
-| 0 | Shared folders host → guest (read-only, optional read-write output folder) usable in agent sessions | host and guest fixes and the i686 Tools package in `R6-11`; real Vista mapping through WebClient open |
+| 0 | Shared folders host → guest (read-only, optional read-write output folder) usable in agent sessions | `R6-11`, verified on the real Vista guest (mapping, remap, idle, 20 MB both ways); `cmd >` redirection to the share unreliable on Vista, stale inbox staging files after a killed Tools open |
 | 1 | Tools calls never left hanging; immediate error on disconnect | `R6-11` (12 s IPC deadline, `tools_disconnected`, connection takeover) |
 | 2, 6-ter | Recoverable transfers: stale begin cleanup, expiry, abort, channel reset without a guest reboot | `R6-11` (expiry, `file_abort`, `tools_reset`); resume after a disconnect open |
-| 3 | Tools/guest TCP stability on Vista (`reset_by_guest`) | `R6-09`; real Vista re-run open |
+| 3 | Tools/guest TCP stability on Vista (`reset_by_guest`) | `R6-09`; no spontaneous reset in the `R6-11` Vista run |
 | 4 | Upload must not silently keep an existing file | `R6-11` (`already_exists`, `replace`) |
 | 5 | `exec` for long processes | `R6-11` (deadline up to 1 h); detached jobs with incremental output open |
-| 6 | Bulk transfer: folders or archives, larger chunks | 64 KiB chunks in `R6-11`; folder upload open (shared folders are the intended path) |
+| 6 | Bulk transfer: folders or archives, larger chunks | 64 KiB chunks in `R6-11` (20 MB in 4.7 s on Vista, commit no longer times out); folder upload open (shared folders are the intended path) |
 | 6-bis | Declared limits, specific errors, commit receipt, inbox stat/list | `R6-11` |
 | 8 | Guest UI inspection to read control values instead of screenshots | open (ADR-0036 exists; check coverage of VB6 controls) |
 | 9 | Wait primitives: window/text appears, process ends | open |
