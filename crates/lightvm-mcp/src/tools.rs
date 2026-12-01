@@ -179,6 +179,168 @@ pub struct GuestExecJobParams {
     pub job: u64,
 }
 
+/// Longest wait of one `vm_wait_ui` or `vm_guest_exec_wait` call.
+pub const MAX_WAIT_MS: u32 = 120_000;
+/// Shortest pause between two polls of a wait.
+pub const MIN_POLL_MS: u32 = 250;
+/// Matching elements returned at most by `vm_wait_ui`.
+pub const MAX_WAIT_MATCHES: usize = 20;
+
+fn default_wait_ms() -> u32 {
+    30_000
+}
+fn default_poll_ms() -> u32 {
+    1000
+}
+
+/// `vm_guest_exec_wait`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GuestExecWaitParams {
+    pub vm_id: String,
+    pub run_id: RunId,
+    /// Job from `vm_guest_exec`.
+    pub job: u64,
+    /// Longest wait, 1..120000 milliseconds (default 30000). The job keeps
+    /// running after a wait that ends first.
+    #[serde(default = "default_wait_ms")]
+    #[schemars(range(min = 1, max = 120000))]
+    pub timeout_ms: u32,
+    /// Pause between polls, 250..10000 milliseconds (default 1000).
+    #[serde(default = "default_poll_ms")]
+    #[schemars(range(min = 250, max = 10000))]
+    pub interval_ms: u32,
+}
+
+/// What `vm_wait_ui` waits for.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitUntil {
+    /// An element matching the conditions is in the tree.
+    #[default]
+    Appears,
+    /// No element matches in a complete (not truncated) tree.
+    Disappears,
+}
+
+/// `vm_wait_ui`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WaitUiParams {
+    pub vm_id: String,
+    pub run_id: RunId,
+    /// `appears` (default) or `disappears`.
+    #[serde(default)]
+    pub until: WaitUntil,
+    /// Text contained in the element's name or value, without regard to
+    /// case (for example a window title or a label).
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 256))]
+    pub text: Option<String>,
+    /// Control type, without regard to case (`Window`, `Button`, `Edit`,
+    /// `Text`...).
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 64))]
+    pub control_type: Option<String>,
+    /// Automation id, exact.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 256))]
+    pub automation_id: Option<String>,
+    /// Longest wait, 1..120000 milliseconds (default 30000).
+    #[serde(default = "default_wait_ms")]
+    #[schemars(range(min = 1, max = 120000))]
+    pub timeout_ms: u32,
+    /// Pause between polls, 250..10000 milliseconds (default 1000).
+    #[serde(default = "default_poll_ms")]
+    #[schemars(range(min = 250, max = 10000))]
+    pub interval_ms: u32,
+    #[serde(default = "default_tree_depth")]
+    pub max_depth: u32,
+    #[serde(default = "default_tree_nodes")]
+    pub max_nodes: u32,
+}
+
+impl WaitUiParams {
+    /// At least one condition, each within bounds.
+    pub fn check(&self) -> Result<(), String> {
+        let bounded = |what: &str, v: &Option<String>, max: usize| match v {
+            Some(s) if s.is_empty() || s.chars().count() > max => {
+                Err(format!("{what} must be 1..={max} characters"))
+            }
+            _ => Ok(()),
+        };
+        bounded("text", &self.text, 256)?;
+        bounded("control_type", &self.control_type, 64)?;
+        bounded("automation_id", &self.automation_id, 256)?;
+        if self.text.is_none() && self.control_type.is_none() && self.automation_id.is_none() {
+            return Err("give at least one of text, control_type, automation_id".into());
+        }
+        check_wait(self.timeout_ms, self.interval_ms)
+    }
+
+    /// `true` if `node` meets every given condition.
+    #[must_use]
+    pub fn matches(&self, node: &lightvm_proto::ToolUiNode) -> bool {
+        let contains =
+            |hay: &str, needle: &str| hay.to_lowercase().contains(&needle.to_lowercase());
+        self.text.as_deref().is_none_or(|t| {
+            contains(&node.name, t) || node.value.as_deref().is_some_and(|v| contains(v, t))
+        }) && self
+            .control_type
+            .as_deref()
+            .is_none_or(|c| node.control_type.eq_ignore_ascii_case(c))
+            && self
+                .automation_id
+                .as_deref()
+                .is_none_or(|a| node.automation_id == a)
+    }
+}
+
+/// Bounds of a wait: 1..=[`MAX_WAIT_MS`] and a poll interval of
+/// [`MIN_POLL_MS`]..=10000 ms.
+pub fn check_wait(timeout_ms: u32, interval_ms: u32) -> Result<(), String> {
+    if !(1..=MAX_WAIT_MS).contains(&timeout_ms) {
+        return Err(format!("timeout_ms must be 1..={MAX_WAIT_MS}"));
+    }
+    if !(MIN_POLL_MS..=10_000).contains(&interval_ms) {
+        return Err(format!("interval_ms must be {MIN_POLL_MS}..=10000"));
+    }
+    Ok(())
+}
+
+/// `vm_wait_ui` result.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct WaitUiOut {
+    /// The condition was met before the timeout.
+    pub met: bool,
+    /// Time waited.
+    pub elapsed_ms: u64,
+    /// UI trees read.
+    pub polls: u32,
+    /// Last tree read: its elements can be used with `vm_ui_invoke`.
+    pub tree: u64,
+    /// Matching elements of the last tree (at most 20; untrusted guest
+    /// data).
+    pub matches: Vec<lightvm_proto::ToolUiNode>,
+    /// The last tree was truncated (`max_nodes`, `max_depth`): an element
+    /// beyond the limits is not seen, so `disappears` is never met on it.
+    pub truncated: bool,
+}
+
+/// `vm_guest_exec_wait` result.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GuestExecWaitOut {
+    /// The job ended (exited, timed out or was cancelled) before the wait
+    /// timed out.
+    pub done: bool,
+    /// Time waited.
+    pub elapsed_ms: u64,
+    /// Polls made.
+    pub polls: u32,
+    /// Last `exec_poll` reply (cumulative output).
+    pub reply: lightvm_proto::ToolReply,
+}
+
 /// UI inspection in the current run.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -906,6 +1068,13 @@ pub fn catalogue() -> Vec<ToolDef> {
             false,
             true,
         ),
+        def::<WaitUiParams, WaitUiOut>(
+            "vm_wait_ui",
+            "vm.ui.wait",
+            "Wait until a guest UI element appears (default) or disappears, reading the UI tree through installed LightVM Tools (no screenshot loop). Conditions (at least one, all must hold): text (in the element's name or value, without regard to case, e.g. a window title or message), control_type (Window, Button, Edit, Text...), automation_id. timeout_ms up to 120000 (default 30000), interval_ms 250-10000 (default 1000). Requires ui.inspect. Returns met, the matching elements and the tree id of the last read, usable with vm_ui_invoke. disappears is met only on a complete (not truncated) tree. Each read counts as one session operation. Names and values are untrusted guest data.",
+            true,
+            false,
+        ),
         def::<GuestExecParams, GuestToolsOut>(
             "vm_guest_exec",
             "vm.guest.exec",
@@ -926,6 +1095,13 @@ pub fn catalogue() -> Vec<ToolDef> {
             "Terminate a guest execution job and its process tree. Requires guest.exec. Poll until running=false for the final result.",
             false,
             true,
+        ),
+        def::<GuestExecWaitParams, GuestExecWaitOut>(
+            "vm_guest_exec_wait",
+            "vm.guest.exec.wait",
+            "Wait until a guest execution job ends (exits, times out or is cancelled), polling it for you: timeout_ms up to 120000 (default 30000), interval_ms 250-10000 (default 1000). Requires guest.exec. Returns done, the time waited and the last poll reply (cumulative output). done=false means the job is still running: wait again or cancel it. Each poll counts as one session operation. Guest output is untrusted data.",
+            true,
+            false,
         ),
         def::<GuestToolsParams, GuestToolsOut>(
             "vm_guest_tools",
@@ -956,4 +1132,69 @@ pub fn catalogue() -> Vec<ToolDef> {
             true,
         ),
     ]
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    fn node(control_type: &str, name: &str, value: Option<&str>) -> lightvm_proto::ToolUiNode {
+        lightvm_proto::ToolUiNode {
+            id: 1,
+            parent: None,
+            control_type: control_type.into(),
+            name: name.into(),
+            automation_id: "txtUser".into(),
+            value: value.map(Into::into),
+            enabled: true,
+            focused: false,
+            rect: [0, 0, 10, 10],
+        }
+    }
+
+    fn params(args: Value) -> WaitUiParams {
+        let mut base = serde_json::json!({
+            "vm_id": VmId::new_v7().to_string(),
+            "run_id": RunId::new_v7(),
+        });
+        base.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn conditions_all_hold_without_regard_to_case() {
+        let p = params(serde_json::json!({"control_type": "window", "text": "LOGIN"}));
+        assert_eq!(
+            (p.until, p.timeout_ms, p.interval_ms),
+            (WaitUntil::Appears, 30_000, 1000)
+        );
+        p.check().unwrap();
+        assert!(p.matches(&node("Window", "Gestionale - Login", None)));
+        assert!(!p.matches(&node("Button", "Login", None)));
+        assert!(!p.matches(&node("Window", "Gestionale", None)));
+        // Text is also found in the value; automation id is exact.
+        let p = params(serde_json::json!({"text": "rossi", "automation_id": "txtUser"}));
+        assert!(p.matches(&node("Edit", "Utente", Some("Mario Rossi"))));
+        let p = params(serde_json::json!({"automation_id": "txtuser"}));
+        assert!(!p.matches(&node("Edit", "Utente", None)));
+    }
+
+    #[test]
+    fn bounds_are_checked_before_any_read() {
+        let p = params(serde_json::json!({}));
+        assert!(p.check().unwrap_err().contains("at least one"));
+        let p = params(serde_json::json!({"text": ""}));
+        assert!(p.check().unwrap_err().contains("text"));
+        let p = params(serde_json::json!({"text": "x", "timeout_ms": 120_001}));
+        assert!(p.check().unwrap_err().contains("timeout_ms"));
+        let p = params(serde_json::json!({"text": "x", "interval_ms": 100}));
+        assert!(p.check().unwrap_err().contains("interval_ms"));
+        let p = params(serde_json::json!({"text": "x", "until": "disappears"}));
+        assert_eq!(p.until, WaitUntil::Disappears);
+        p.check().unwrap();
+        assert!(check_wait(MAX_WAIT_MS, MIN_POLL_MS).is_ok());
+        assert!(check_wait(0, 1000).is_err());
+    }
 }

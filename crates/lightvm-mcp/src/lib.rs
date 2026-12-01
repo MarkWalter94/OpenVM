@@ -413,6 +413,10 @@ fn unexpected() -> ToolError {
     ToolError::new("protocol_error", "unexpected reply from LightVM")
 }
 
+fn elapsed_ms(start: tokio::time::Instant, now: tokio::time::Instant) -> u64 {
+    u64::try_from(now.duration_since(start).as_millis()).unwrap_or(u64::MAX)
+}
+
 const T_SHORT: Duration = Duration::from_secs(30);
 const T_LONG: Duration = Duration::from_secs(1800);
 
@@ -1979,8 +1983,12 @@ impl Adapter {
         }
     }
 
-    async fn guest_tools(&self, p: GuestToolsParams) -> Result<Output, ToolError> {
-        let vm_id = vm_id(&p.vm_id)?;
+    async fn guest_call(
+        &self,
+        vm_id: VmId,
+        run_id: RunId,
+        call: lightvm_proto::ToolCall,
+    ) -> Result<lightvm_proto::ToolReply, ToolError> {
         let (ipc, auth, _) = self.active()?;
         match self
             .agent(
@@ -1988,17 +1996,115 @@ impl Adapter {
                 &auth,
                 AgentCall::GuestTools {
                     vm_id,
-                    run_id: p.run_id,
-                    call: p.command,
+                    run_id,
+                    call,
                 },
                 Duration::from_secs(15),
             )
             .await?
         {
-            ResponseBody::GuestTools { reply } => Ok(Output::Json(
-                serde_json::to_value(GuestToolsOut { reply }).map_err(|_| unexpected())?,
-            )),
+            ResponseBody::GuestTools { reply } => Ok(reply),
             _ => Err(unexpected()),
+        }
+    }
+
+    async fn guest_tools(&self, p: GuestToolsParams) -> Result<Output, ToolError> {
+        let reply = self
+            .guest_call(vm_id(&p.vm_id)?, p.run_id, p.command)
+            .await?;
+        Ok(Output::Json(
+            serde_json::to_value(GuestToolsOut { reply }).map_err(|_| unexpected())?,
+        ))
+    }
+
+    /// Item 9: polls the UI tree until an element matching the conditions
+    /// appears or disappears, or the wait times out. Errors of a read end
+    /// the wait at once.
+    async fn wait_ui(&self, p: tools::WaitUiParams) -> Result<Output, ToolError> {
+        p.check().map_err(ToolError::invalid)?;
+        let vm = vm_id(&p.vm_id)?;
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_millis(u64::from(p.timeout_ms));
+        let mut polls = 0u32;
+        loop {
+            let reply = self
+                .guest_call(
+                    vm,
+                    p.run_id,
+                    lightvm_proto::ToolCall::UiTree {
+                        max_depth: p.max_depth,
+                        max_nodes: p.max_nodes,
+                    },
+                )
+                .await?;
+            polls += 1;
+            let lightvm_proto::ToolReply::Tree {
+                tree,
+                nodes,
+                truncated,
+            } = reply
+            else {
+                return Err(unexpected());
+            };
+            let matches: Vec<_> = nodes.into_iter().filter(|n| p.matches(n)).collect();
+            let met = match p.until {
+                tools::WaitUntil::Appears => !matches.is_empty(),
+                tools::WaitUntil::Disappears => matches.is_empty() && !truncated,
+            };
+            let now = tokio::time::Instant::now();
+            let pause = Duration::from_millis(u64::from(p.interval_ms));
+            if met || now + pause > deadline {
+                let out = tools::WaitUiOut {
+                    met,
+                    elapsed_ms: elapsed_ms(start, now),
+                    polls,
+                    tree,
+                    matches: matches.into_iter().take(tools::MAX_WAIT_MATCHES).collect(),
+                    truncated,
+                };
+                return Ok(Output::Json(
+                    serde_json::to_value(out).map_err(|_| unexpected())?,
+                ));
+            }
+            tokio::time::sleep(pause).await;
+        }
+    }
+
+    /// Item 9: polls a guest execution job until it ends or the wait times
+    /// out (the job keeps running then).
+    async fn guest_exec_wait(&self, p: tools::GuestExecWaitParams) -> Result<Output, ToolError> {
+        tools::check_wait(p.timeout_ms, p.interval_ms).map_err(ToolError::invalid)?;
+        let vm = vm_id(&p.vm_id)?;
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_millis(u64::from(p.timeout_ms));
+        let mut polls = 0u32;
+        loop {
+            let reply = self
+                .guest_call(
+                    vm,
+                    p.run_id,
+                    lightvm_proto::ToolCall::ExecPoll { job: p.job },
+                )
+                .await?;
+            polls += 1;
+            let lightvm_proto::ToolReply::Exec { running, .. } = &reply else {
+                return Err(unexpected());
+            };
+            let done = !*running;
+            let now = tokio::time::Instant::now();
+            let pause = Duration::from_millis(u64::from(p.interval_ms));
+            if done || now + pause > deadline {
+                let out = tools::GuestExecWaitOut {
+                    done,
+                    elapsed_ms: elapsed_ms(start, now),
+                    polls,
+                    reply,
+                };
+                return Ok(Output::Json(
+                    serde_json::to_value(out).map_err(|_| unexpected())?,
+                ));
+            }
+            tokio::time::sleep(pause).await;
         }
     }
 
@@ -2101,6 +2207,8 @@ impl Adapter {
                 })
                 .await
             }
+            "vm_wait_ui" => self.wait_ui(parse(args)?).await,
+            "vm_guest_exec_wait" => self.guest_exec_wait(parse(args)?).await,
             "vm_guest_type_text" => {
                 let p: tools::GuestTypeTextParams = parse(args)?;
                 lightvm_proto::validate_type_text(&p.text).map_err(|m| ToolError::invalid(&m))?;
@@ -2348,6 +2456,8 @@ mod tests {
             "vm_guest_files_abort",
             "vm_guest_tools_reset",
             "vm_guest_type_text",
+            "vm_wait_ui",
+            "vm_guest_exec_wait",
         ] {
             assert!(names.contains(&n), "{n}");
         }
