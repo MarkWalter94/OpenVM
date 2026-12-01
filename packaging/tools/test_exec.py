@@ -67,7 +67,7 @@ class ExecutionTests(unittest.TestCase):
             self.execution.poll(1)
 
     def test_invalid_requests(self):
-        for command, timeout in [("", 1), ("a\0b", 1), ("x" * 8193, 1), ("true", 0), ("true", 120001)]:
+        for command, timeout in [("", 1), ("a\0b", 1), ("x" * 8193, 1), ("true", 0), ("true", 3600001)]:
             with self.assertRaises(ValueError):
                 self.execution.start(1, command, timeout)
 

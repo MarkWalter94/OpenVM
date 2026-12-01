@@ -16,7 +16,14 @@ use crate::policy::{Gate, Secret};
 use crate::protocol::{self, FileRequest, Hello};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
+/// Deadline for one request frame or reply once it has started; it is never
+/// applied to the idle wait between requests.
+#[cfg(not(test))]
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const IO_TIMEOUT: Duration = Duration::from_millis(500);
+const IDLE_POLL: Duration = Duration::from_millis(5);
+const IDLE_PERMIT_CHECK: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -218,6 +225,12 @@ fn serve(
     )?;
     let permit = gate.permit();
     while !shared.stopped.load(Ordering::SeqCst) {
+        // An idle connection stays open: the guest WebDAV front end keeps one
+        // channel for the whole session and must not lose it between
+        // Explorer operations. The I/O deadline starts with the first byte.
+        if !wait_for_request(&stream, gate, &permit, cancelled)? {
+            break;
+        }
         let mut wire =
             crate::wire_io::Wire::new(&mut stream, Instant::now() + IO_TIMEOUT, cancelled);
         let Some(request) = protocol::read::<_, FileRequest>(&mut wire)? else {
@@ -227,10 +240,47 @@ fn serve(
             break;
         }
         let reply = files.dispatch(&permit, request);
+        let mut wire =
+            crate::wire_io::Wire::new(&mut stream, Instant::now() + IO_TIMEOUT, cancelled);
         protocol::write(&mut wire, &reply)?;
         flush_records(shared, files);
     }
     Ok(())
+}
+
+/// Waits without a deadline for the first byte of the next request frame.
+/// Returns false when the peer closed the connection, or when the permit
+/// became stale (grant replaced or expired) while idle, so the guest
+/// reconnects and is admitted under the current grant. A revocation alone
+/// keeps the connection: requests are answered with a refusal until the
+/// supervisor suspends the run, which bumps the epoch and closes it.
+fn wait_for_request(
+    stream: &TcpStream,
+    gate: &Gate,
+    permit: &crate::policy::Permit,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<bool> {
+    let mut probe = [0u8; 1];
+    let mut checked = Instant::now();
+    loop {
+        if cancelled() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        match stream.peek(&mut probe) {
+            Ok(0) => return Ok(false),
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+        if checked.elapsed() >= IDLE_PERMIT_CHECK {
+            checked = Instant::now();
+            if !gate.revoked() && permit.with_run(|| Ok(())).is_err() {
+                return Ok(false);
+            }
+        }
+        std::thread::sleep(IDLE_POLL);
+    }
 }
 
 /// Guest-side synchronous file channel. A failed or partial frame poisons
@@ -269,5 +319,126 @@ impl FileClient {
             self.stream.take();
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::Share;
+    use crate::policy::{Feature, Grant};
+    use crate::protocol::{FileReply, RelativePath};
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn grant() -> Grant {
+        Grant {
+            features: [Feature::ShareRead].into(),
+            shares: [("builds".into(), false)].into(),
+            ..Grant::default()
+        }
+    }
+
+    fn setup() -> (Temp, FileServer, Hello, Gate) {
+        let dir = std::env::temp_dir().join(format!(
+            "lightvm-tools-server-{}",
+            Secret::generate().unwrap().export()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let root = Temp(std::fs::canonicalize(dir).unwrap());
+        let secret = Secret::generate().unwrap();
+        let hello = Hello {
+            version: 1,
+            vm: "vm-a".into(),
+            run: "run-1".into(),
+            credential: secret.export(),
+        };
+        let gate = Gate::new(grant());
+        let files = FileService::new(BTreeMap::from([(
+            "builds".into(),
+            Share::open(&root.0, false).unwrap(),
+        )]))
+        .unwrap();
+        let server = FileServer::start(
+            hello.vm.clone(),
+            hello.run.clone(),
+            secret,
+            gate.clone(),
+            files,
+        )
+        .unwrap();
+        (root, server, hello, gate)
+    }
+
+    fn list() -> FileRequest {
+        FileRequest::List {
+            share: "builds".into(),
+            path: RelativePath::new(vec![]).unwrap(),
+        }
+    }
+
+    #[test]
+    fn an_idle_connection_outlives_the_request_deadline() {
+        let (_root, mut server, hello, _gate) = setup();
+        let mut client = FileClient::connect(server.address(), &hello).unwrap();
+        assert!(matches!(
+            client.call(&list()).unwrap(),
+            FileReply::Entries { .. }
+        ));
+        std::thread::sleep(IO_TIMEOUT * 4);
+        assert!(matches!(
+            client.call(&list()).unwrap(),
+            FileReply::Entries { .. }
+        ));
+        server.stop();
+    }
+
+    #[test]
+    fn a_replaced_grant_closes_the_idle_connection() {
+        let (_root, mut server, hello, gate) = setup();
+        let mut old = FileClient::connect(server.address(), &hello).unwrap();
+        gate.replace(grant());
+        std::thread::sleep(IDLE_PERMIT_CHECK * 4);
+        assert!(old.call(&list()).is_err());
+        let mut new = FileClient::connect(server.address(), &hello).unwrap();
+        assert!(matches!(
+            new.call(&list()).unwrap(),
+            FileReply::Entries { .. }
+        ));
+        server.stop();
+    }
+
+    #[test]
+    fn a_stalled_frame_still_hits_the_request_deadline() {
+        let (_root, mut server, hello, _gate) = setup();
+        let mut socket = TcpStream::connect(server.address()).unwrap();
+        protocol::write(&mut socket, &hello).unwrap();
+        let _: Welcome = protocol::read(&mut socket).unwrap().unwrap();
+        std::thread::sleep(IO_TIMEOUT * 2);
+        socket.write_all(&[0, 0]).unwrap();
+        socket.set_read_timeout(Some(IO_TIMEOUT * 6)).unwrap();
+        let start = Instant::now();
+        let mut b = [0; 1];
+        assert!(matches!(socket.read(&mut b), Ok(0) | Err(_)));
+        assert!(start.elapsed() < IO_TIMEOUT * 5);
+        server.stop();
+    }
+
+    #[test]
+    fn suspend_closes_an_idle_connection() {
+        let (_root, mut server, hello, _gate) = setup();
+        let mut client = FileClient::connect(server.address(), &hello).unwrap();
+        std::thread::sleep(IO_TIMEOUT * 2);
+        server.stop_handle().suspend();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(client.call(&list()).is_err());
+        server.stop();
     }
 }

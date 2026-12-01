@@ -41,6 +41,13 @@ int main(void){
     start("for /L %i in (1,1,3000) do @echo abcdefghijklmnopqrstuvwxyz",3000,4);finish();
     assert(execution.code==0);assert(execution.truncated);assert(execution.stdout_size==EXEC_OUTPUT);exec_clear();
     start("for /L %i in (1,1,2147483647) do @rem",30000,5);exec_clear();assert(!execution.active);
+    /* The deadline cap is one hour; one millisecond more is refused. */
+    start("for /L %i in (1,1,2147483647) do @rem",EXEC_MAX_TIMEOUT,8);assert(execution.timeout==3600000);exec_clear();assert(!execution.active);
+    {
+        char request[]="{\"command\":\"echo x\",\"timeout_ms\":3600001}",reply[256]={0};JDoc doc;JToken tokens[8];JOut out;
+        assert(jparse(&doc,request,strlen(request),tokens,8));jout(&out,reply,sizeof(reply));guest_exec(&out,&doc,0,9,1,0);
+        assert(out.ok&&strstr(reply,"invalid_execution")&&!execution.worker);
+    }
     {
         HANDLE parent=CreateJobObjectW(NULL,NULL);BOOL member;
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;

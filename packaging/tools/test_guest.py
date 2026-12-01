@@ -62,8 +62,14 @@ class Files(unittest.TestCase):
         self.files.clear()
         for fd in self.files.roots.values(): guest.os.close(fd)
         self.temp.cleanup()
-    def begin(self, data, name='payload.zip'):
-        return self.files.call(dict(op='begin', share='inbox', path=[name], size=len(data), sha256=hashlib.sha256(data).hexdigest()))['transfer']
+    def begin(self, data, name='payload.zip', replace=None):
+        request = dict(op='begin', share='inbox', path=[name], size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        if replace is not None: request['replace'] = replace
+        return self.files.call(request)['transfer']
+    def upload(self, data, name='payload.zip', replace=None):
+        token = self.begin(data, name, replace)
+        self.files.call(dict(op='write', transfer=token, offset=0, data=data.hex()))
+        self.files.call(dict(op='commit', transfer=token))
     def test_verified_commit_cancel_and_no_replace(self):
         data = b'payload' * 5000
         token = self.begin(data)
@@ -71,12 +77,51 @@ class Files(unittest.TestCase):
         self.files.call(dict(op='write', transfer=token, offset=0, data=data.hex()))
         self.files.call(dict(op='commit', transfer=token))
         self.assertEqual((self.root/'inbox/payload.zip').read_bytes(), data)
-        token = self.begin(b'new')
+        # A create-only begin on an existing name is refused before any data.
+        with self.assertRaises(guest.FileError) as refused: self.begin(b'new')
+        self.assertEqual(refused.exception.code, 'already_exists')
+        self.assertEqual(self.files.transfers, {})
+        # A name that appears after begin is still never overwritten, and the slot is freed.
+        token = self.begin(b'new', 'late.zip')
+        (self.root/'inbox/late.zip').write_bytes(b'other')
         self.files.call(dict(op='write', transfer=token, offset=0, data=b'new'.hex()))
-        with self.assertRaises(FileExistsError): self.files.call(dict(op='commit', transfer=token))
-        self.files.clear()
+        with self.assertRaises(guest.FileError) as refused: self.files.call(dict(op='commit', transfer=token))
+        self.assertEqual(refused.exception.code, 'already_exists')
+        self.assertEqual(self.files.transfers, {})
+        self.assertEqual((self.root/'inbox/late.zip').read_bytes(), b'other')
         self.assertEqual((self.root/'inbox/payload.zip').read_bytes(), data)
+        self.assertEqual(sorted(p.name for p in (self.root/'inbox').iterdir()), ['late.zip', 'payload.zip'])
+    def test_replace_publishes_atomically(self):
+        self.upload(b'old')
+        self.upload(b'replacement', replace=True)
+        self.assertEqual((self.root/'inbox/payload.zip').read_bytes(), b'replacement')
         self.assertEqual([p.name for p in (self.root/'inbox').iterdir()], ['payload.zip'])
+        self.assertEqual(self.files.transfers, {})
+    def test_specific_commit_codes_free_the_slot(self):
+        token = self.begin(b'abc')
+        self.files.call(dict(op='write', transfer=token, offset=0, data='6162'))
+        with self.assertRaises(guest.FileError) as refused: self.files.call(dict(op='commit', transfer=token))
+        self.assertEqual(refused.exception.code, 'size_mismatch')
+        token = self.begin(b'abc')
+        self.files.call(dict(op='write', transfer=token, offset=0, data='646566'))
+        with self.assertRaises(guest.FileError) as refused: self.files.call(dict(op='commit', transfer=token))
+        self.assertEqual(refused.exception.code, 'checksum_mismatch')
+        self.assertEqual(self.files.transfers, {})
+        self.assertEqual(list((self.root/'inbox').iterdir()), [])
+    def test_abandoned_slots_are_reaped(self):
+        tokens = [self.begin(b'x', 'f%d' % i) for i in range(guest.MAX_TRANSFERS)]
+        with self.assertRaises(guest.FileError) as refused: self.begin(b'x', 'extra')
+        self.assertEqual(refused.exception.code, 'transfer_limit')
+        self.files.reap(guest.time.monotonic() + guest.TRANSFER_IDLE + 1)
+        self.assertEqual(self.files.transfers, {})
+        self.assertEqual(list((self.root/'inbox').iterdir()), [])
+        self.assertTrue(self.begin(b'x', 'extra') not in tokens)
+    def test_list_reports_name_size_and_kind(self):
+        self.upload(b'abc')
+        (self.root/'inbox/folder').mkdir()
+        entries = self.files.call(dict(op='list', share='inbox', path=[]))['entries']
+        self.assertEqual(sorted((e['name'], e['directory'], e['size']) for e in entries if not e['directory']), [('payload.zip', False, 3)])
+        self.assertIn('folder', [e['name'] for e in entries if e['directory']])
     def test_bad_hash_and_gap_never_publish(self):
         token = self.begin(b'abc')
         with self.assertRaises(ValueError): self.files.call(dict(op='write', transfer=token, offset=1, data='616263'))
@@ -138,6 +183,33 @@ class Images(unittest.TestCase):
     def test_image_dimensions_are_limited(self):
         for width, height in ((0, 1), (8193, 1), (4096, 4096)):
             with self.assertRaises(ValueError): self.images.dimensions(guest.struct.pack('<4sII', b'LIMG', width, height))
+
+class ChannelRetry(unittest.TestCase):
+    def run_call(self, op, outcomes):
+        channel = guest.Channel({})
+        channel.stream = mock.Mock()
+        connects = []
+        def connect():
+            connects.append(1)
+            channel.stream = mock.Mock()
+        channel.connect = connect
+        outcomes = iter(outcomes)
+        def receive(stream, progress=None):
+            outcome = next(outcomes)
+            if isinstance(outcome, tuple):
+                if progress is not None: progress['started'] = True
+                raise outcome[0]
+            if isinstance(outcome, Exception): raise outcome
+            return outcome
+        with mock.patch.object(guest, 'send'), mock.patch.object(guest, 'receive', receive):
+            return channel.call(dict(op=op)), len(connects)
+    def test_reused_connection_reconnects_once_before_any_reply(self):
+        self.assertEqual(self.run_call('mkdir', [EOFError('closed'), {'result': 'ok'}]), ({'result': 'ok'}, 1))
+    def test_partial_reply_is_replayed_only_for_reads(self):
+        self.assertEqual(self.run_call('list', [(EOFError('cut'),), {'result': 'entries', 'entries': []}])[1], 1)
+        with self.assertRaises(EOFError): self.run_call('commit', [(EOFError('cut'),), {'result': 'ok'}])
+    def test_second_failure_is_reported(self):
+        with self.assertRaises(EOFError): self.run_call('list', [EOFError('closed'), EOFError('closed')])
 
 class WebDAV(unittest.TestCase):
     def test_invalid_paths_are_refused_before_any_host_request(self):

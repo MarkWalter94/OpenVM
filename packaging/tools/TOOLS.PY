@@ -24,6 +24,18 @@ MAX_FRAME = 256 * 1024
 CHUNK = 64 * 1024
 MAX_FILE = 4 * 1024**3
 MAX_HTTP = 32 * 1024
+MAX_TRANSFERS = 8
+TRANSFER_IDLE = 120.0
+MAX_EXEC_MS = 3600000
+DAV_MODIFIED = "Mon, 01 Jan 2001 00:00:00 GMT"
+DAV_CREATED = "2001-01-01T00:00:00Z"
+
+
+class FileError(ValueError):
+    """A guest file refusal with a stable code reported inside the file reply."""
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
 
 
 def exact(stream, size):
@@ -36,8 +48,11 @@ def exact(stream, size):
     return bytes(result)
 
 
-def receive(stream):
-    size = struct.unpack("!I", exact(stream, 4))[0]
+def receive(stream, progress=None):
+    first = exact(stream, 1)
+    if progress is not None:
+        progress["started"] = True
+    size = struct.unpack("!I", first + exact(stream, 3))[0]
     if not 0 < size <= MAX_FRAME:
         raise ValueError("frame limit")
     return json.loads(exact(stream, size))
@@ -68,6 +83,10 @@ class Channel:
         except BaseException:
             stream.close()
             raise
+        if not self.control:
+            # A host operation (for example a large commit) may take longer
+            # than the connect deadline; the host bounds each frame itself.
+            stream.settimeout(120)
         self.stream = stream
 
     def close(self):
@@ -75,16 +94,32 @@ class Channel:
             self.stream.close()
             self.stream = None
 
+    READ_ONLY = ("list", "read")
+
     def call(self, request):
         with self.lock:
+            reused = self.stream is not None
+            progress = dict(started=False)
             try:
                 if not self.stream:
                     self.connect()
                 send(self.stream, request)
+                return receive(self.stream, progress)
+            except (OSError, EOFError, ValueError) as error:
+                self.close()
+                # A reused connection may have been closed by the host while
+                # idle: reconnect once. A request is replayed only when no
+                # reply byte arrived (and never after a timeout), or when it
+                # is read-only.
+                if (not reused or isinstance(error, (socket.timeout, ValueError))
+                        or (progress["started"] and request.get("op") not in self.READ_ONLY)):
+                    raise
+            try:
+                self.connect()
+                send(self.stream, request)
                 return receive(self.stream)
             except (OSError, EOFError, ValueError):
                 self.close()
-                # Writes are never replayed after an uncertain response.
                 raise
 
 
@@ -125,11 +160,45 @@ class GuestFiles:
 
     def cancel(self, transfer):
         item = self.transfers.pop(transfer)
-        os.close(item["file"])
         try:
-            os.unlink(item["stage"], dir_fd=item["parent"])
+            if item["file"] is not None:
+                os.close(item["file"])
+            if item["stage"]:
+                try:
+                    os.unlink(item["stage"], dir_fd=item["parent"])
+                except FileNotFoundError:
+                    pass
         finally:
             os.close(item["parent"])
+
+    def reap(self, now=None):
+        """Abandoned begins must not hold the eight slots forever."""
+        now = time.monotonic() if now is None else now
+        for transfer, item in list(self.transfers.items()):
+            if now - item["last"] > TRANSFER_IDLE:
+                try:
+                    self.cancel(transfer)
+                except OSError:
+                    pass
+
+    def publish(self, item):
+        os.fsync(item["file"])
+        os.close(item["file"])
+        item["file"] = None
+        try:
+            if item["replace"]:
+                os.replace(item["stage"], item["name"], src_dir_fd=item["parent"], dst_dir_fd=item["parent"])
+            else:
+                # link() is the atomic create-only publication.
+                os.link(item["stage"], item["name"], src_dir_fd=item["parent"], dst_dir_fd=item["parent"], follow_symlinks=False)
+        except FileExistsError:
+            raise FileError("already_exists")
+        if item["replace"]:
+            item["stage"] = None
+        try:
+            os.fsync(item["parent"])
+        except OSError:
+            pass
 
     def clear(self):
         for transfer in list(self.transfers):
@@ -140,32 +209,39 @@ class GuestFiles:
 
     def call(self, request):
         op = request["op"]
+        self.reap()
         if op in ("write", "commit", "cancel"):
             transfer = request["transfer"]
             item = self.transfers[transfer]
             if op == "cancel":
                 self.cancel(transfer)
-            elif op == "write":
-                data = bytes.fromhex(request["data"])
-                if (not data or len(data) > CHUNK or request["offset"] != item["written"]
-                        or len(data) > item["size"] - item["written"]):
-                    self.cancel(transfer)
-                    raise ValueError("invalid chunk")
-                view = memoryview(data)
-                while view:
-                    count = os.write(item["file"], view)
-                    if not count:
-                        raise OSError("write failed")
-                    view = view[count:]
-                item["hash"].update(data)
-                item["written"] += len(data)
-            else:
-                if item["written"] != item["size"] or item["hash"].hexdigest() != item["expected"]:
-                    self.cancel(transfer)
-                    raise ValueError("checksum mismatch")
-                os.fsync(item["file"])
-                os.link(item["stage"], item["name"], src_dir_fd=item["parent"], dst_dir_fd=item["parent"], follow_symlinks=False)
+                return {"result": "ok"}
+            # Every failure below frees the slot and removes the staging file.
+            try:
+                if op == "write":
+                    data = bytes.fromhex(request["data"])
+                    if (not data or len(data) > CHUNK or request["offset"] != item["written"]
+                            or len(data) > item["size"] - item["written"]):
+                        raise ValueError("invalid chunk")
+                    view = memoryview(data)
+                    while view:
+                        count = os.write(item["file"], view)
+                        if not count:
+                            raise OSError("write failed")
+                        view = view[count:]
+                    item["hash"].update(data)
+                    item["written"] += len(data)
+                    item["last"] = time.monotonic()
+                    return {"result": "ok"}
+                if item["written"] != item["size"]:
+                    raise FileError("size_mismatch")
+                if item["hash"].hexdigest() != item["expected"]:
+                    raise FileError("checksum_mismatch")
+                self.publish(item)
+            except BaseException:
                 self.cancel(transfer)
+                raise
+            self.cancel(transfer)
             return {"result": "ok"}
         parent, name = self.parent(request)
         try:
@@ -185,13 +261,31 @@ class GuestFiles:
                     os.close(fd)
             if op == "begin":
                 size, digest = request["size"], request["sha256"]
-                if not name or not 0 <= size <= MAX_FILE or len(self.transfers) >= 8 or len(bytes.fromhex(digest)) != 32:
-                    raise ValueError("transfer limit")
+                replace = request.get("replace", False) is True
+                if not name or not 0 <= size <= MAX_FILE or len(bytes.fromhex(digest)) != 32:
+                    raise ValueError("transfer bounds")
+                if len(self.transfers) >= MAX_TRANSFERS:
+                    raise FileError("transfer_limit")
+                # A create-only upload is refused before any data is sent.
+                try:
+                    os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    exists = True
+                except FileNotFoundError:
+                    exists = False
+                if exists and not replace:
+                    raise FileError("already_exists")
                 transfer = os.urandom(32).hex()
                 stage = ".lightvm-transfer-" + transfer
                 fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
-                self.transfers[transfer] = dict(parent=os.dup(parent), file=fd, stage=stage, name=name,
-                                                size=size, written=0, expected=digest, hash=hashlib.sha256())
+                try:
+                    duplicate = os.dup(parent)
+                except BaseException:
+                    os.close(fd)
+                    os.unlink(stage, dir_fd=parent)
+                    raise
+                self.transfers[transfer] = dict(parent=duplicate, file=fd, stage=stage, name=name, replace=replace,
+                                                size=size, written=0, expected=digest, hash=hashlib.sha256(),
+                                                last=time.monotonic())
                 return {"result": "transfer", "transfer": transfer}
             if op == "list":
                 directory = parent if name is None else os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
@@ -433,7 +527,7 @@ class GuestExec:
 
     def start(self, ident, command, timeout_ms):
         if (not isinstance(command, str) or not command or "\0" in command
-                or len(command.encode()) > 8192 or not 1 <= timeout_ms <= 120000):
+                or len(command.encode()) > 8192 or not 1 <= timeout_ms <= MAX_EXEC_MS):
             raise ValueError("execution bounds")
         with self.lock:
             if self.job and self.job["running"]:
@@ -555,8 +649,12 @@ def control_loop(bootstrap):
                         desktop.invoke(command)
                         reply = dict(result="ok")
                     elif op == "file":
-                        reply = dict(result="file", reply=files.call(command["request"]))
+                        try:
+                            reply = dict(result="file", reply=files.call(command["request"]))
+                        except FileError as error:
+                            reply = dict(result="file", reply=dict(result="error", code=error.code))
                     elif op == "flush":
+                        files.reap()
                         if files.transfers:
                             raise ValueError("file transfer active")
                         os.sync()
@@ -647,7 +745,12 @@ def webdav_handler(channel, shares):
             data = ['<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">']
             for href, entry in entries:
                 kind = "<D:collection/>" if entry["directory"] else ""
-                data.append("<D:response><D:href>" + xml.escape(href) + "</D:href><D:propstat><D:prop><D:displayname>" + xml.escape(entry["name"]) + "</D:displayname><D:resourcetype>" + kind + "</D:resourcetype><D:getcontentlength>" + str(entry["size"]) + "</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
+                # The host listing carries no times; redirectors require a
+                # well-formed date, so a constant one is reported.
+                data.append("<D:response><D:href>" + xml.escape(href) + "</D:href><D:propstat><D:prop><D:displayname>" + xml.escape(entry["name"]) + "</D:displayname><D:resourcetype>" + kind + "</D:resourcetype><D:getcontentlength>" + str(entry["size"]) + "</D:getcontentlength>"
+                            + "<D:getcontenttype>" + ("httpd/unix-directory" if entry["directory"] else "application/octet-stream") + "</D:getcontenttype>"
+                            + "<D:getlastmodified>" + DAV_MODIFIED + "</D:getlastmodified><D:creationdate>" + DAV_CREATED + "</D:creationdate>"
+                            + "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
             data.append("</D:multistatus>")
             self.finish_response(207, "".join(data).encode(), "application/xml; charset=utf-8")
 
@@ -785,9 +888,15 @@ def run(config):
         if len(config[key]) != 64 or len(bytes.fromhex(config[key])) != 32:
             raise ValueError("invalid Tools credential")
     channel = Channel(config)
+    # The listener is guest-loopback only, never a host/LAN service. Binding
+    # it first makes a second Tools instance exit before it opens a control
+    # channel next to the running one.
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 47081), webdav_handler(channel, {s["name"] for s in config["shares"]}))
+    except OSError:
+        sys.exit("LightVM Tools is already running")
+    server.daemon_threads = True
     threading.Thread(target=control_loop, args=(config,), daemon=True).start()
-    # The listener is guest-loopback only, never a host/LAN service.
-    server = http.server.HTTPServer(("127.0.0.1", 47081), webdav_handler(channel, {s["name"] for s in config["shares"]}))
     server.serve_forever(poll_interval=0.5)
 
 

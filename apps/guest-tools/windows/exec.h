@@ -1,5 +1,9 @@
 /* Guest-only command execution. One process tree per control connection. */
 #define EXEC_OUTPUT 2048
+/* One hour. GetTickCount differences stay exact across its 49.7-day wrap,
+   and output beyond EXEC_OUTPUT is drained and discarded, so a long job
+   never blocks on a full pipe or grows memory. */
+#define EXEC_MAX_TIMEOUT 3600000
 typedef struct {
     CRITICAL_SECTION lock;
     HANDLE process, group, worker, output, error;
@@ -94,7 +98,7 @@ static void guest_exec(JOut *out,const JDoc *doc,int command,uint64_t id,int sta
         EnterCriticalSection(&execution.lock);
         if(execution.active){LeaveCriticalSection(&execution.lock);error_reply(out,"execution_busy");return;}
         LeaveCriticalSection(&execution.lock);
-        if(!id||!timeout||timeout>120000||!jstring(doc,jget(doc,command,"command"),text,sizeof(text))||!text[0]){error_reply(out,"invalid_execution");return;}
+        if(!id||!timeout||timeout>EXEC_MAX_TIMEOUT||!jstring(doc,jget(doc,command,"command"),text,sizeof(text))||!text[0]){error_reply(out,"invalid_execution");return;}
         exec_clear();
         memset(&si,0,sizeof(si));memset(&pi,0,sizeof(pi));memset(&limits,0,sizeof(limits));
         execution.group=CreateJobObjectW(NULL,NULL);

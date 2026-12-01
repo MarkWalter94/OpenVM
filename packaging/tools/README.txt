@@ -13,7 +13,11 @@ existing permission, without an administrator prompt. Other disks are not
 mounted. If desktop mounting is unavailable or denied, open the CD manually.
 
 Named shared folders are available through guest-loopback WebDAV:
-http://127.0.0.1:47081/<ShareName>/. Windows attempts drive mapping. Linux can
+http://127.0.0.1:47081/<ShareName>/. Windows maps each share to a drive
+letter from Z: downward (never below G:, skipping letters in use) through
+\\localhost@47081\DavWWWRoot\<ShareName>, and re-checks the mappings every
+30 seconds and after a reconnect, so a share appears once the WebClient
+service runs. Only one Tools process runs per user session. Linux can
 open dav://127.0.0.1:47081/<ShareName>/ in a WebDAV-capable file manager.
 The host enforces read-only/write scope independently of guest mappings.
 The WebDAV compatibility layer does not yet enforce exclusive file locks.
@@ -33,12 +37,17 @@ execution is separately opt-in: enable it in VM settings and approve the
 guest.exec session permission. MCP vm_guest_exec starts a command inside
 the VM as the Tools user; vm_guest_exec_poll returns output and exit status,
 and vm_guest_exec_cancel stops it. Commands use /bin/sh on Linux and cmd.exe
-on Windows, with a deadline up to 120 seconds (default 30) and capture limited
-to the first 2048 bytes per stream. No graphical terminal is required.
+on Windows, with a deadline up to 1 hour (3600000 ms, default 30 s) and capture
+limited to the first 2048 bytes per stream; later output is drained and
+discarded. No graphical terminal is required.
 Update the installed guest component to use this channel.
 
-Files are streamed with exact size/SHA-256 validation and create-only guest
-inbox publication; host share writes can explicitly replace a file. Interrupted
+Files are streamed with exact size/SHA-256 validation. Guest inbox uploads are
+create-only unless the request asks to replace: an existing name is refused
+with already_exists before any data is sent, and a replacing upload is
+renamed over the old file atomically. Commit failures report size_mismatch,
+checksum_mismatch or already_exists; transfer slots idle for 120 seconds are
+released. Host share writes can explicitly replace a file. Interrupted
 writes are cancelled on channel disconnect. A private supervisor journal records host staging writes. On the next Tools
 start it removes recorded staging files; final destinations are preserved.
 Corrupt records or links stop recovery. Host power-loss durability is unqualified.
