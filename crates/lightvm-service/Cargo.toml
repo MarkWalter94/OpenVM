@@ -164,3 +164,7 @@ required-features = ["supervisor"]
 [[test]]
 name = "windows11_real"
 required-features = ["supervisor"]
+
+[[test]]
+name = "user_snapshots_real"
+required-features = ["supervisor"]
