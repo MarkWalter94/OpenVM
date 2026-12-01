@@ -155,7 +155,7 @@ fn guest_execution_validates_bounds_before_sending() {
         },
         Command::ExecStart {
             command: "true".into(),
-            timeout_ms: 120001,
+            timeout_ms: 3_600_001,
         },
         Command::ExecPoll { job: 0 },
         Command::ExecCancel { job: 0 },
@@ -165,7 +165,7 @@ fn guest_execution_validates_bounds_before_sending() {
     assert!(
         Command::ExecStart {
             command: "echo hello".into(),
-            timeout_ms: 120000
+            timeout_ms: 3_600_000
         }
         .validate()
         .is_ok()
@@ -393,7 +393,7 @@ fn guest_file_requests_cannot_name_host_shares_or_delete_guest_files() {
                 share: "outbox".into(),
                 path: path.clone(),
                 offset: 0,
-                length: 65536,
+                length: 65537,
             },
         },
         Command::File {
@@ -572,4 +572,195 @@ fn production_python_guest_streams_verified_inbox_and_outbox() {
         }
         r => panic!("{r:?}"),
     }
+}
+
+#[test]
+fn a_new_authenticated_connection_takes_over_and_fails_the_in_flight_call() {
+    let (server, _, hello) = setup();
+    let mut old = connect(&server, &hello);
+    let generation = server.generation();
+    let worker = server.clone();
+    let call = std::thread::spawn(move || worker.call(Command::ClipboardRead));
+    // The stale connection receives the request but never answers.
+    let _: Request = protocol::read(&mut old).unwrap().unwrap();
+    let start = Instant::now();
+    let mut new = TcpStream::connect(server.address()).unwrap();
+    new.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    protocol::write(&mut new, &hello).unwrap();
+    let _: lightvm_tools::server::Welcome = protocol::read(&mut new).unwrap().unwrap();
+    let error = call.join().unwrap().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
+    assert_eq!(error.to_string(), lightvm_tools::control::TOOLS_DISCONNECTED);
+    assert!(start.elapsed() < Duration::from_secs(2), "waited for the deadline");
+    assert!(server.generation() > generation);
+    // The old socket is closed by the host.
+    old.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut byte = [0u8; 1];
+    assert!(matches!(std::io::Read::read(&mut old, &mut byte), Ok(0) | Err(_)));
+    let until = Instant::now() + Duration::from_secs(2);
+    while !server.connected() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let guest = std::thread::spawn(move || {
+        let request: Request = protocol::read(&mut new).unwrap().unwrap();
+        protocol::write(
+            &mut new,
+            &Response {
+                id: request.id,
+                reply: Reply::Clipboard {
+                    text: "new connection".into(),
+                },
+            },
+        )
+        .unwrap();
+    });
+    assert!(
+        matches!(server.call(Command::ClipboardRead).unwrap(), Reply::Clipboard { text } if text == "new connection")
+    );
+    guest.join().unwrap();
+}
+
+#[test]
+fn an_unauthenticated_connection_does_not_replace_the_current_one() {
+    let (server, _, hello) = setup();
+    let mut stream = connect(&server, &hello);
+    let generation = server.generation();
+    let mut intruder = TcpStream::connect(server.address()).unwrap();
+    let wrong = Hello {
+        version: 1,
+        vm: hello.vm.clone(),
+        run: hello.run.clone(),
+        credential: Secret::generate().unwrap().export(),
+    };
+    protocol::write(&mut intruder, &wrong).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(server.generation(), generation);
+    assert!(server.connected());
+    let guest = std::thread::spawn(move || {
+        let request: Request = protocol::read(&mut stream).unwrap().unwrap();
+        protocol::write(
+            &mut stream,
+            &Response {
+                id: request.id,
+                reply: Reply::Ok,
+            },
+        )
+        .unwrap();
+    });
+    assert!(matches!(
+        server
+            .call(Command::ClipboardWrite { text: "x".into() })
+            .unwrap(),
+        Reply::Ok
+    ));
+    guest.join().unwrap();
+}
+
+#[test]
+fn a_guest_closing_mid_call_fails_it_at_once_as_tools_disconnected() {
+    let (server, _, hello) = setup();
+    let mut stream = connect(&server, &hello);
+    let worker = server.clone();
+    let start = Instant::now();
+    let call = std::thread::spawn(move || worker.call(Command::ClipboardRead));
+    let _: Request = protocol::read(&mut stream).unwrap().unwrap();
+    drop(stream);
+    let error = call.join().unwrap().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
+    assert_eq!(error.to_string(), lightvm_tools::control::TOOLS_DISCONNECTED);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let error = server.call(Command::ClipboardRead).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
+}
+
+#[test]
+fn validation_messages_name_the_limit() {
+    use lightvm_tools::protocol::{FileRequest as F, RelativePath as P};
+    let message = |c: Command| c.validate().unwrap_err().to_string();
+    assert_eq!(
+        message(Command::ExecStart {
+            command: "x".into(),
+            timeout_ms: 3_600_001
+        }),
+        "exec timeout_ms 3600001 above maximum 3600000"
+    );
+    assert_eq!(
+        message(Command::File {
+            request: F::Write {
+                transfer: "ab".into(),
+                offset: 0,
+                data: "00".repeat(65537),
+            }
+        }),
+        "chunk 65537 bytes above maximum 65536"
+    );
+    assert_eq!(
+        message(Command::File {
+            request: F::Begin {
+                replace: false,
+                share: "inbox".into(),
+                path: P::new(vec!["big.bin".into()]).unwrap(),
+                size: 4 * 1024 * 1024 * 1024 + 1,
+                sha256: "0".repeat(64),
+            }
+        }),
+        "file size 4294967297 above maximum 4294967296"
+    );
+    assert!(
+        message(Command::File {
+            request: F::Read {
+                share: "outbox".into(),
+                path: P::new(vec!["a".into()]).unwrap(),
+                offset: 0,
+                length: 65537,
+            }
+        })
+        .contains("65536")
+    );
+    // 64 KiB chunks, inbox listing/reading and replace are accepted.
+    let path = P::new(vec!["a.bin".into()]).unwrap();
+    for request in [
+        F::Write {
+            transfer: "ab".into(),
+            offset: 0,
+            data: "00".repeat(65536),
+        },
+        F::List {
+            share: "inbox".into(),
+            path: P::new(vec![]).unwrap(),
+        },
+        F::Read {
+            share: "inbox".into(),
+            path: path.clone(),
+            offset: 0,
+            length: 65536,
+        },
+        F::Begin {
+            replace: true,
+            share: "inbox".into(),
+            path: path.clone(),
+            size: 4 * 1024 * 1024 * 1024,
+            sha256: "0".repeat(64),
+        },
+    ] {
+        Command::File { request }.validate().unwrap();
+    }
+    assert!(
+        Command::File {
+            request: F::Begin {
+                replace: false,
+                share: "outbox".into(),
+                path,
+                size: 1,
+                sha256: "0".repeat(64),
+            }
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Command::try_from(lightvm_proto::ToolCall::ToolsReset).is_err()
+            && Command::try_from(lightvm_proto::ToolCall::FileAbort { transfer: None }).is_err()
+    );
 }

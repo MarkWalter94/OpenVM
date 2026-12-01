@@ -1157,6 +1157,7 @@ impl ToolsRecord {
                 name: Some(record.path.components().join("/")),
                 bytes: Some(record.bytes),
                 reason: Some(format!("{}:{}", record.operation, record.outcome)),
+                sha256: None,
             },
         }
     }
@@ -1176,6 +1177,17 @@ pub trait BackendPort: VmBackend + Send + 'static {
         _run: RunId,
         _command: lightvm_tools::control::Command,
     ) -> Result<lightvm_tools::control::Reply, PublicError> {
+        Err(PublicError::unsupported(
+            "guest Tools channel is not available",
+        ))
+    }
+    /// Generation of the guest Tools control connection of the run: it
+    /// changes on every reconnection (guest-side transfers are then gone).
+    fn tools_generation(&self, _vm: VmId, _run: RunId) -> Option<u64> {
+        None
+    }
+    /// Closes both guest Tools channels of the run; the guest reconnects.
+    fn tools_reset(&mut self, _vm: VmId, _run: RunId) -> Result<(), PublicError> {
         Err(PublicError::unsupported(
             "guest Tools channel is not available",
         ))
@@ -1405,6 +1417,8 @@ where
     net_tainted: BTreeMap<VmId, RunId>,
     tool_trees: BTreeMap<(VmId, Option<SessionId>), ToolTree>,
     tool_execs: BTreeMap<(VmId, Option<SessionId>), (RunId, u64)>,
+    tool_transfers: crate::tool_transfers::TransferRegistry,
+    tool_transfer_idle: std::time::Duration,
 }
 
 /// A network event of a run (ADR-0033), audited by the engine and recorded
@@ -1528,6 +1542,8 @@ where
             net_tainted: BTreeMap::new(),
             tool_trees: BTreeMap::new(),
             tool_execs: BTreeMap::new(),
+            tool_transfers: Default::default(),
+            tool_transfer_idle: crate::tool_transfers::TRANSFER_IDLE,
             agent_storage: BTreeMap::new(),
         };
         let _ = e.state_changes();
@@ -1986,8 +2002,44 @@ where
             .collect()
     }
 
+    /// Configured Tools shares with this session's grant (names only).
+    fn agent_shares(
+        &self,
+        config: &VmConfig,
+        session: SessionId,
+    ) -> Vec<lightvm_proto::ipc::AgentShareView> {
+        let tools = &config.tools;
+        if !tools.enabled {
+            return Vec::new();
+        }
+        let grant = self.core.sessions().get(session).map(|s| &s.grant);
+        let has = |c| grant.is_some_and(|g| g.capabilities.contains(&c));
+        tools
+            .shares
+            .iter()
+            .enumerate()
+            .map(|(i, share)| {
+                let granted = grant.and_then(|g| g.tools.shares.get(&share.name).copied());
+                lightvm_proto::ipc::AgentShareView {
+                    name: share.name.clone(),
+                    writable: share.writable,
+                    granted: granted.is_some() && has(Capability::ShareRead),
+                    granted_write: granted == Some(true)
+                        && share.writable
+                        && has(Capability::ShareWrite),
+                    expected_drive: u8::try_from(i)
+                        .ok()
+                        .and_then(|i| b'Z'.checked_sub(i))
+                        .filter(|l| *l >= b'G')
+                        .map(|l| format!("{}:", l as char)),
+                }
+            })
+            .collect()
+    }
+
     fn agent_view(&self, st: VmStatus, session: SessionId) -> AgentVmView {
         let network_endpoints = self.agent_endpoints(&st.config, session);
+        let tool_shares = self.agent_shares(&st.config, session);
         AgentVmView {
             vm_id: st.vm_id,
             name: st.name,
@@ -1999,6 +2051,7 @@ where
                     session_id: session,
                 },
             network_endpoints,
+            tool_shares,
         }
     }
 
@@ -2258,6 +2311,438 @@ fn shot_reply(shot: &StoredShot) -> ResponseBody {
     }
 }
 
+/// Tools calls that move file data: no session operation is counted and no
+/// audit record is written when they succeed (begin, commit, cancel and the
+/// first read of a file are counted and audited with size and SHA-256).
+fn tool_chunk(call: &lightvm_proto::ToolCall) -> bool {
+    use lightvm_proto::{ToolCall, ToolFileRequest as Q};
+    match call {
+        ToolCall::File {
+            request: Q::Write { .. },
+        } => true,
+        ToolCall::File {
+            request: Q::Read { offset, .. },
+        } => *offset > 0,
+        _ => false,
+    }
+}
+
+/// Audit details of a file or recovery call: names and sizes, never data.
+fn tool_audit(call: &lightvm_proto::ToolCall, detail: &mut lightvm_proto::ToolAudit) {
+    use lightvm_proto::{ToolCall, ToolFileRequest as Q};
+    let request = match call {
+        ToolCall::File { request } => request,
+        ToolCall::FileAbort { .. } => {
+            detail.reason = Some("file_abort".into());
+            return;
+        }
+        ToolCall::ToolsReset => {
+            detail.reason = Some("tools_reset".into());
+            return;
+        }
+        _ => return,
+    };
+    let (share, path, op) = match request {
+        Q::List { share, path } => (Some(share), Some(path), "list"),
+        Q::Read {
+            share,
+            path,
+            length,
+            ..
+        } => {
+            detail.bytes = Some(u64::from(*length));
+            (Some(share), Some(path), "read")
+        }
+        Q::Begin {
+            share,
+            path,
+            size,
+            sha256,
+            replace,
+        } => {
+            detail.bytes = Some(*size);
+            detail.sha256 = Some(sha256.to_ascii_lowercase());
+            (
+                Some(share),
+                Some(path),
+                if *replace { "begin_replace" } else { "begin" },
+            )
+        }
+        Q::Write { data, .. } => {
+            detail.bytes = Some(data.len() as u64 / 2);
+            (None, None, "write")
+        }
+        Q::Commit { .. } => (None, None, "commit"),
+        Q::Cancel { .. } => (None, None, "cancel"),
+        Q::Mkdir { .. } | Q::Remove { .. } | Q::Rename { .. } => (None, None, "other"),
+    };
+    detail.share = share.cloned();
+    detail.name = path.map(|p| p.components().join("/"));
+    detail.reason = Some(op.into());
+}
+
+fn file_op(call: &lightvm_proto::ToolCall) -> &'static str {
+    use lightvm_proto::{ToolCall, ToolFileRequest as Q};
+    match call {
+        ToolCall::File { request } => match request {
+            Q::List { .. } => "list",
+            Q::Read { .. } => "read",
+            Q::Begin { .. } => "begin",
+            Q::Write { .. } => "write",
+            Q::Commit { .. } => "commit",
+            Q::Cancel { .. } => "cancel",
+            _ => "file",
+        },
+        ToolCall::ClipboardImage { .. } => "image",
+        _ => "file",
+    }
+}
+
+/// Transfer named by a chunk, commit or cancel.
+fn file_transfer(call: &lightvm_proto::ToolCall) -> Option<&str> {
+    use lightvm_proto::{ToolCall, ToolFileRequest as Q};
+    match call {
+        ToolCall::File {
+            request:
+                Q::Write { transfer, .. } | Q::Commit { transfer } | Q::Cancel { transfer },
+        } => Some(transfer),
+        _ => None,
+    }
+}
+
+/// Largest serialized Tools reply: a 64 KiB chunk (131072 hex characters)
+/// with its envelope, below the IPC frame limit.
+const MAX_TOOLS_REPLY: usize = 192 * 1024;
+
+impl<S, A, B, M> CoreEngine<S, A, B, M>
+where
+    S: CatalogStore + MediaImportPort + BaselinePort + VmImportPort + Send + 'static,
+    A: AuditSink + Send + 'static,
+    B: BackendPort,
+    M: MediaGuardPort + Send + 'static,
+{
+    /// The entry of `path` in its inbox folder: `None` if the guest could
+    /// not list the folder, `Some(None)` if the name is not there.
+    #[allow(clippy::option_option)]
+    fn inbox_entry(
+        &mut self,
+        vm: VmId,
+        run: RunId,
+        path: &[String],
+    ) -> Result<Option<Option<lightvm_proto::ToolFileEntry>>, PublicError> {
+        use lightvm_proto::{ToolFileReply as R, ToolFileRequest as Q, ToolReply};
+        let Some((name, parent)) = path.split_last() else {
+            return Ok(None);
+        };
+        let parent = lightvm_proto::ToolRelativePath::new(parent.to_vec())
+            .map_err(crate::tool_transfers::invalid_request)?;
+        let reply = self.backend.tools_call(
+            vm,
+            run,
+            lightvm_tools::control::Command::File {
+                request: Q::List {
+                    share: "inbox".into(),
+                    path: parent,
+                },
+            },
+        )?;
+        let ToolReply::File {
+            reply: R::Entries { entries },
+        } = reply
+        else {
+            return Ok(None);
+        };
+        let found = entries
+            .iter()
+            .find(|e| e.name == *name)
+            .or_else(|| entries.iter().find(|e| e.name.eq_ignore_ascii_case(name)));
+        Ok(Some(found.cloned()))
+    }
+
+    /// Best effort: the guest drops the partial file and frees the slot.
+    fn cancel_in_guest(&mut self, vm: VmId, run: RunId, transfer: &str) {
+        let _ = self.backend.tools_call(
+            vm,
+            run,
+            lightvm_tools::control::Command::File {
+                request: lightvm_proto::ToolFileRequest::Cancel {
+                    transfer: transfer.into(),
+                },
+            },
+        );
+    }
+
+    fn record_transfer_end(
+        &mut self,
+        vm: VmId,
+        t: &crate::tool_transfers::HostTransfer,
+        reason: &str,
+    ) {
+        let actor = t
+            .owner
+            .map_or(Actor::System, |session_id| Actor::Agent { session_id });
+        self.core.record_tools(
+            actor,
+            vm,
+            t.run,
+            AuditAction::ToolsCall,
+            AuditOutcome::Failed,
+            lightvm_proto::ToolAudit {
+                feature: Capability::FilesTransfer.as_str().into(),
+                share: Some("inbox".into()),
+                name: Some(t.path.join("/")),
+                bytes: Some(t.size),
+                reason: Some(reason.into()),
+                sha256: Some(t.sha256.clone()),
+            },
+        );
+    }
+
+    /// Forgets uploads the guest no longer has (run over, Tools reconnected,
+    /// session over) and cancels in the guest those idle for
+    /// [`crate::tool_transfers::TRANSFER_IDLE`].
+    fn expire_transfers(&mut self) {
+        if self.tool_transfers.is_empty() {
+            return;
+        }
+        // Current run and Tools connection generation of every VM concerned.
+        let state: BTreeMap<VmId, (Option<RunId>, Option<u64>)> = self
+            .tool_transfers
+            .vms()
+            .into_iter()
+            .map(|vm| {
+                let run = self.core.current_run(vm);
+                (vm, (run, run.and_then(|r| self.backend.tools_generation(vm, r))))
+            })
+            .collect();
+        let live = |vm: VmId, t: &crate::tool_transfers::HostTransfer| {
+            state
+                .get(&vm)
+                .is_some_and(|(r, g)| *r == Some(t.run) && *g == t.generation)
+        };
+        let core = &self.core;
+        let gone = self.tool_transfers.take_unless(|vm, t| {
+            live(vm, t)
+                && t.owner.is_none_or(|s| {
+                    core.sessions()
+                        .get(s)
+                        .is_some_and(|s| s.state != SessionState::Terminated)
+                })
+        });
+        for (vm, id, t) in gone {
+            // A session that ended leaves its slot in a guest still connected.
+            if live(vm, &t) {
+                self.cancel_in_guest(vm, t.run, &id);
+            }
+            self.record_transfer_end(vm, &t, "dropped");
+        }
+        let now = std::time::Instant::now();
+        let limit = self.tool_transfer_idle;
+        let idle = self
+            .tool_transfers
+            .take_unless(|_, t| now.duration_since(t.last) < limit);
+        for (vm, id, t) in idle {
+            self.cancel_in_guest(vm, t.run, &id);
+            self.record_transfer_end(vm, &t, "expired");
+        }
+    }
+
+    /// Idle time after which an open guest upload is cancelled (tests).
+    pub fn set_tools_transfer_idle(&mut self, idle: std::time::Duration) {
+        self.tool_transfer_idle = idle;
+    }
+
+    /// `tools_reset`: any granted Tools capability allows it.
+    fn reset_tools(
+        &mut self,
+        caller: &Caller,
+        vm: VmId,
+        run: RunId,
+    ) -> Result<lightvm_proto::ToolReply, PublicError> {
+        let mut first = None;
+        let mut granted = None;
+        for cap in [
+            Capability::FilesTransfer,
+            Capability::GuestExec,
+            Capability::Clipboard,
+            Capability::UiInspect,
+            Capability::ShareRead,
+            Capability::ShareWrite,
+            Capability::Usb,
+        ] {
+            match self.core.authorize_tools(caller, vm, run, cap) {
+                Ok(()) => {
+                    granted = Some(cap);
+                    break;
+                }
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        let cap = granted.ok_or_else(|| {
+            first.unwrap_or_else(|| PublicError::permission_denied("no Tools capability granted"))
+        })?;
+        self.core.admit_tools(caller, vm, run, cap)?;
+        self.backend.tools_reset(vm, run)?;
+        // The guest drops its uploads, jobs and trees with the connection.
+        self.tool_transfers.clear_vm(vm);
+        self.tool_execs.retain(|(v, _), _| *v != vm);
+        self.tool_trees.retain(|(v, _), _| *v != vm);
+        Ok(lightvm_proto::ToolReply::Ok)
+    }
+
+    /// `file_abort`: cancels one or all uploads of the caller in this run.
+    fn abort_transfers(
+        &mut self,
+        vm: VmId,
+        run: RunId,
+        owner: Option<SessionId>,
+        transfer: Option<&str>,
+    ) -> Result<lightvm_proto::ToolReply, PublicError> {
+        let ids = match transfer {
+            Some(id) => {
+                self.tool_transfers.owned(vm, run, owner, id)?;
+                vec![id.to_owned()]
+            }
+            None => self.tool_transfers.ids_of(vm, run, owner),
+        };
+        for id in &ids {
+            if let Some(t) = self.tool_transfers.remove(vm, id) {
+                self.cancel_in_guest(vm, run, id);
+                self.record_transfer_end(vm, &t, "aborted");
+            }
+        }
+        Ok(lightvm_proto::ToolReply::Aborted {
+            transfers: u32::try_from(ids.len()).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// A guest file error: the guest cancels an upload on any failed chunk
+    /// or commit, so the host forgets it too.
+    fn file_refused(&mut self, vm: VmId, call: &lightvm_proto::ToolCall, code: &str) -> PublicError {
+        let op = file_op(call);
+        let t = file_transfer(call).and_then(|id| self.tool_transfers.remove(vm, id));
+        if op == "commit"
+            && code == "file_operation_refused"
+            && t.as_ref().is_some_and(|t| t.replace && t.target_existed)
+        {
+            return PublicError::state_conflict(
+                "the guest could not replace the existing file (already_exists): this guest Tools version does not overwrite; remove the file in the guest or choose another name. The guest cancelled the upload",
+            )
+            .with_detail("reason", "already_exists")
+            .with_detail("guest_code", code)
+            .with_detail("operation", op);
+        }
+        crate::tool_transfers::guest_file_error(code, op)
+    }
+
+    /// After a commit the file must be listed with the declared size.
+    fn verify_commit(
+        &mut self,
+        vm: VmId,
+        run: RunId,
+        t: &crate::tool_transfers::HostTransfer,
+    ) -> Result<bool, PublicError> {
+        match self.inbox_entry(vm, run, &t.path) {
+            Ok(Some(Some(e))) if !e.directory && e.size == t.size => Ok(true),
+            Ok(Some(_)) => Err(PublicError::state_conflict(
+                "the guest acknowledged the commit but the file is not in the inbox with the declared size (commit_not_visible)",
+            )
+            .with_detail("reason", "commit_not_visible")),
+            Ok(None) | Err(_) => Ok(false),
+        }
+    }
+
+    /// Host checks of an inbox upload step before it reaches the guest.
+    fn check_transfer_step(
+        &mut self,
+        vm: VmId,
+        run: RunId,
+        owner: Option<SessionId>,
+        request: &lightvm_proto::ToolFileRequest,
+        detail: &mut lightvm_proto::ToolAudit,
+    ) -> Result<(), PublicError> {
+        use lightvm_proto::ToolFileRequest as Q;
+        let failed = || {
+            PublicError::state_conflict(
+                "an earlier chunk or commit of this upload got no guest answer; the guest state is unknown: cancel it (or file_abort) and begin again",
+            )
+            .with_detail("reason", "transfer_failed")
+        };
+        match request {
+            Q::Write {
+                transfer,
+                offset,
+                data,
+            } => {
+                let t = self.tool_transfers.owned(vm, run, owner, transfer)?;
+                if t.failed {
+                    return Err(failed());
+                }
+                let len = data.len() as u64 / 2;
+                if *offset != t.written {
+                    return Err(PublicError::invalid_argument(format!(
+                        "chunk offset {offset} is not the next expected offset {}",
+                        t.written
+                    ))
+                    .with_detail("reason", "offset_mismatch")
+                    .with_detail("expected_offset", t.written.to_string()));
+                }
+                if len > t.size - t.written {
+                    return Err(PublicError::invalid_argument(format!(
+                        "chunk of {len} bytes at offset {offset} exceeds the declared size {}",
+                        t.size
+                    ))
+                    .with_detail("reason", "size_exceeded"));
+                }
+            }
+            Q::Commit { transfer } => {
+                let t = self.tool_transfers.owned(vm, run, owner, transfer)?;
+                detail.share = Some("inbox".into());
+                detail.name = Some(t.path.join("/"));
+                detail.bytes = Some(t.size);
+                detail.sha256 = Some(t.sha256.clone());
+                if t.failed {
+                    return Err(failed());
+                }
+                if t.written != t.size {
+                    return Err(PublicError::invalid_argument(format!(
+                        "upload incomplete: {} of {} bytes written",
+                        t.written, t.size
+                    ))
+                    .with_detail("reason", "incomplete"));
+                }
+            }
+            Q::Cancel { transfer } => {
+                if self.tool_transfers.foreign(vm, owner, transfer) {
+                    return Err(PublicError::permission_denied(
+                        "the upload belongs to another caller",
+                    ));
+                }
+                if let Some(t) = self.tool_transfers.get(vm, transfer) {
+                    detail.share = Some("inbox".into());
+                    detail.name = Some(t.path.join("/"));
+                    detail.bytes = Some(t.size);
+                    detail.sha256 = Some(t.sha256.clone());
+                }
+            }
+            Q::Begin { .. }
+                if self.tool_transfers.ids_of(vm, run, owner).len()
+                    >= crate::tool_transfers::MAX_TRANSFERS_PER_CALLER =>
+            {
+                return Err(PublicError::resource_limit(format!(
+                    "at most {} open uploads per caller: commit, cancel or file_abort one",
+                    crate::tool_transfers::MAX_TRANSFERS_PER_CALLER
+                ))
+                .with_detail("reason", "too_many_transfers"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 impl<S, A, B, M> VmEngine for CoreEngine<S, A, B, M>
 where
     S: CatalogStore + MediaImportPort + BaselinePort + VmImportPort + Send + 'static,
@@ -2272,16 +2757,22 @@ where
         run: RunId,
         call: lightvm_proto::ToolCall,
     ) -> Result<lightvm_proto::ToolReply, PublicError> {
-        use lightvm_proto::{ToolCall, ToolReply};
+        use lightvm_proto::{ToolCall, ToolFileReply as R, ToolFileRequest as Q, ToolReply};
         self.apply_observations();
         self.sync_gates();
+        self.expire_transfers();
         let cap = call.capability();
         let actor = caller.actor();
-        let detail = lightvm_proto::ToolAudit {
+        let chunk = tool_chunk(&call);
+        let mut detail = lightvm_proto::ToolAudit {
             feature: cap.as_str().into(),
             ..Default::default()
         };
+        tool_audit(&call, &mut detail);
         let result = (|| {
+            if matches!(call, ToolCall::ToolsReset) {
+                return self.reset_tools(caller, vm, run);
+            }
             self.core.authorize_tools(caller, vm, run, cap)?;
             let session = match caller {
                 Caller::Agent { session_id, .. } => Some(*session_id),
@@ -2316,36 +2807,150 @@ where
                     expires,
                 },
             );
-            let command = lightvm_tools::control::Command::from(call.clone());
-            command.validate().map_err(|_| {
-                PublicError::invalid_argument("invalid Tools request or size limit")
-            })?;
-            self.core.admit_tools(caller, vm, run, cap)?;
-            self.core.record_tools(
-                actor,
-                vm,
-                run,
-                AuditAction::ToolsCall,
-                AuditOutcome::Accepted,
-                detail.clone(),
-            );
-            let mut reply = self.backend.tools_call(vm, run, command)?;
+            if let ToolCall::FileAbort { transfer } = &call {
+                self.core.admit_tools(caller, vm, run, cap)?;
+                return self.abort_transfers(vm, run, session, transfer.as_deref());
+            }
+            let command = lightvm_tools::control::Command::try_from(call.clone())
+                .and_then(|c| c.validate().map(|()| c))
+                .map_err(crate::tool_transfers::invalid_request)?;
+            if let ToolCall::File { request } = &call {
+                self.check_transfer_step(vm, run, session, request, &mut detail)?;
+            }
+            // Chunks of an open upload (and reads past the first chunk) do
+            // not count as session operations: the upload or file does.
+            if !chunk {
+                self.core.admit_tools(caller, vm, run, cap)?;
+                self.core.record_tools(
+                    actor,
+                    vm,
+                    run,
+                    AuditAction::ToolsCall,
+                    AuditOutcome::Accepted,
+                    detail.clone(),
+                );
+            }
+            let mut target_existed = false;
+            if let ToolCall::File {
+                request: Q::Begin { path, replace, .. },
+            } = &call
+            {
+                // Old guests ignore `replace` and never report an existing
+                // target: check it here, before any guest slot is used.
+                target_existed = matches!(
+                    self.inbox_entry(vm, run, path.components())?,
+                    Some(Some(_))
+                );
+                if target_existed && !*replace {
+                    return Err(crate::tool_transfers::already_exists());
+                }
+            }
+            let generation = self.backend.tools_generation(vm, run);
+            let reply = match self.backend.tools_call(vm, run, command) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    if let Some(id) = file_transfer(&call) {
+                        let gone = matches!(call, ToolCall::File { request: Q::Cancel { .. } })
+                            || e.details
+                                .as_ref()
+                                .is_some_and(|d| d.get("reason").is_some_and(|r| r == "tools_disconnected"));
+                        if gone {
+                            self.tool_transfers.remove(vm, id);
+                        } else if let Some(t) = self.tool_transfers.get_mut(vm, id) {
+                            t.failed = true;
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             self.sync_gates();
             self.core.authorize_tools(caller, vm, run, cap)?;
             reply
                 .validate_for(&call)
                 .map_err(|_| PublicError::infrastructure("guest returned invalid Tools data"))?;
             if let ToolReply::Error { code } = reply {
-                return Err(PublicError::unsupported(
-                    "guest Tools operation is unavailable or refused",
-                )
-                .with_detail("guest_code", code));
+                return Err(PublicError::unsupported(format!(
+                    "guest Tools operation is unavailable or refused ({code})"
+                ))
+                .with_detail("guest_code", code.clone())
+                .with_detail("reason", code));
+            }
+            if let ToolReply::File {
+                reply: R::Error { code },
+            }
+            | ToolReply::ClipboardImage {
+                reply: R::Error { code },
+            } = &reply
+            {
+                return Err(self.file_refused(vm, &call, code));
+            }
+            let mut reply = reply;
+            match &call {
+                ToolCall::File {
+                    request:
+                        Q::Begin {
+                            path,
+                            size,
+                            sha256,
+                            replace,
+                            ..
+                        },
+                } => {
+                    if let ToolReply::File {
+                        reply: R::Transfer { transfer },
+                    } = &reply
+                    {
+                        self.tool_transfers.insert(
+                            vm,
+                            transfer.clone(),
+                            crate::tool_transfers::HostTransfer {
+                                run,
+                                owner: session,
+                                generation,
+                                path: path.components().to_vec(),
+                                size: *size,
+                                sha256: sha256.to_ascii_lowercase(),
+                                written: 0,
+                                last: std::time::Instant::now(),
+                                replace: *replace,
+                                target_existed,
+                                failed: false,
+                            },
+                        );
+                    }
+                }
+                ToolCall::File {
+                    request: Q::Write { transfer, data, .. },
+                } => {
+                    if let Some(t) = self.tool_transfers.get_mut(vm, transfer) {
+                        t.written += data.len() as u64 / 2;
+                        t.last = std::time::Instant::now();
+                    }
+                }
+                ToolCall::File {
+                    request: Q::Commit { transfer },
+                } => {
+                    if let Some(t) = self.tool_transfers.remove(vm, transfer) {
+                        let verified = self.verify_commit(vm, run, &t)?;
+                        reply = ToolReply::Committed {
+                            size: t.size,
+                            sha256: t.sha256,
+                            verified,
+                        };
+                    }
+                }
+                ToolCall::File {
+                    request: Q::Cancel { transfer },
+                } => {
+                    self.tool_transfers.remove(vm, transfer);
+                }
+                _ => {}
             }
             loop {
                 let size = serde_json::to_vec(&reply)
                     .map_err(|_| PublicError::infrastructure("Tools reply encoding failed"))?
                     .len();
-                if size <= 48 * 1024 {
+                if size <= MAX_TOOLS_REPLY {
                     break;
                 }
                 match &mut reply {
@@ -2377,18 +2982,22 @@ where
             }
             Ok(reply)
         })();
-        self.core.record_tools(
-            actor,
-            vm,
-            run,
-            AuditAction::ToolsCall,
-            if result.is_ok() {
-                AuditOutcome::Succeeded
-            } else {
-                AuditOutcome::Denied
-            },
-            detail,
-        );
+        // Successful chunks are not audited one by one: the upload is, at
+        // begin, commit, cancel, abort and expiry, with size and SHA-256.
+        if !(chunk && result.is_ok()) {
+            self.core.record_tools(
+                actor,
+                vm,
+                run,
+                AuditAction::ToolsCall,
+                if result.is_ok() {
+                    AuditOutcome::Succeeded
+                } else {
+                    AuditOutcome::Denied
+                },
+                detail,
+            );
+        }
         result
     }
     fn list_vms(&mut self, caller: &Caller) -> Result<Vec<VmSummary>, PublicError> {
@@ -3395,6 +4004,7 @@ where
     }
 
     fn sync_tools(&mut self) -> Vec<ToolsRecord> {
+        self.expire_transfers();
         let records = self.backend.take_tools_records();
         for r in &records {
             let actor = self

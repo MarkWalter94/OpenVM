@@ -36,10 +36,13 @@ mod tools;
 mod tools_wire;
 
 pub use tools::{
-    ToolCall, ToolGrant, ToolReply, ToolShare, ToolUiAction, ToolUiNode, ToolsConfig,
-    valid_tool_name,
+    TOOL_MAX_EXEC_TIMEOUT_MS, ToolCall, ToolGrant, ToolReply, ToolShare, ToolUiAction, ToolUiNode,
+    ToolsConfig, valid_tool_name,
 };
-pub use tools_wire::{ToolFileEntry, ToolFileReply, ToolFileRequest, ToolRelativePath};
+pub use tools_wire::{
+    TOOL_MAX_CHUNK_BYTES, TOOL_MAX_FILE_BYTES, ToolFileEntry, ToolFileReply, ToolFileRequest,
+    ToolRelativePath,
+};
 
 pub use audit::{AuditAction, AuditEvent, AuditOutcome, NetworkAudit, ToolAudit};
 pub use error::{ErrorCode, ProtocolError, ProtocolErrorCode, PublicError, ReplyError};

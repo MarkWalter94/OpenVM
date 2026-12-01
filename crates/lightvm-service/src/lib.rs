@@ -61,6 +61,8 @@ pub mod start;
 #[cfg(feature = "supervisor")]
 pub mod supervisor;
 #[cfg(feature = "supervisor")]
+pub mod tool_transfers;
+#[cfg(feature = "supervisor")]
 pub mod tools;
 #[cfg(feature = "supervisor")]
 pub mod vmware;

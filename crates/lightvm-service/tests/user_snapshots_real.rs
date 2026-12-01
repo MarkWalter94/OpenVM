@@ -677,7 +677,7 @@ fn e2e_real_guest_snapshots_revert_and_boot() {
                 &mut c,
                 Request::ImportVmware {
                     vmx_path: vmx.to_string_lossy().into_owned(),
-                    name: VmName::parse(&format!("{name} snapshots")).unwrap(),
+                    name: VmName::parse(format!("{name} snapshots")).unwrap(),
                     display: DisplayAdapter::Standard,
                 },
             )

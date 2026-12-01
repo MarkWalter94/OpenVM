@@ -45,9 +45,29 @@ pub enum ToolCall {
     File {
         request: crate::ToolFileRequest,
     },
+    /// Host-side: cancel one inbox upload of this caller (`transfer`) or all
+    /// of them (no `transfer`). The guest drops the partial file and frees
+    /// its slot. Needs files.transfer.
+    FileAbort {
+        #[serde(default)]
+        transfer: Option<String>,
+    },
+    /// Host-side recovery: close both guest Tools channels of this run. The
+    /// guest cancels all its transfers and reconnects by itself (no guest
+    /// reboot). Needs any granted Tools capability.
+    ToolsReset,
 }
 
+/// Longest guest command runtime accepted by `exec_start` (1 hour).
+pub const TOOL_MAX_EXEC_TIMEOUT_MS: u32 = 3_600_000;
+
 impl ToolCall {
+    /// `true` for operations served by the host alone, never sent to the guest.
+    #[must_use]
+    pub const fn host_only(&self) -> bool {
+        matches!(self, Self::FileAbort { .. } | Self::ToolsReset)
+    }
+
     pub fn capability(&self) -> Capability {
         match self {
             Self::ClipboardRead | Self::ClipboardWrite { .. } | Self::ClipboardImage { .. } => {
@@ -58,7 +78,9 @@ impl ToolCall {
             }
             Self::UiTree { .. } => Capability::UiInspect,
             Self::UiInvoke { .. } => Capability::UiAct,
-            Self::File { .. } => Capability::FilesTransfer,
+            Self::File { .. } | Self::FileAbort { .. } => Capability::FilesTransfer,
+            // Nominal: the supervisor accepts any granted Tools capability.
+            Self::ToolsReset => Capability::FilesTransfer,
         }
     }
 }
@@ -115,6 +137,18 @@ pub enum ToolReply {
     },
     Error {
         code: String,
+    },
+    /// Host receipt of a committed inbox upload: declared size and SHA-256
+    /// (verified by the guest at commit). `verified` is `true` when a
+    /// listing after the commit showed the file with that size.
+    Committed {
+        size: u64,
+        sha256: String,
+        verified: bool,
+    },
+    /// Host result of `file_abort`: uploads cancelled.
+    Aborted {
+        transfers: u32,
     },
 }
 
@@ -426,6 +460,15 @@ impl std::fmt::Debug for ToolReply {
             Self::File { reply } => f.debug_tuple("File").field(reply).finish(),
             Self::ClipboardImage { reply } => f.debug_tuple("ClipboardImage").field(reply).finish(),
             Self::Error { code } => f.debug_tuple("Error").field(code).finish(),
+            Self::Committed { size, verified, .. } => f
+                .debug_struct("Committed")
+                .field("size", size)
+                .field("verified", verified)
+                .finish_non_exhaustive(),
+            Self::Aborted { transfers } => f
+                .debug_struct("Aborted")
+                .field("transfers", transfers)
+                .finish(),
         }
     }
 }

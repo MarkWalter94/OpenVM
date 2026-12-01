@@ -7,8 +7,9 @@ use std::io;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Default byte limit per frame (payload).
-pub const DEFAULT_MAX_FRAME: u32 = 64 * 1024;
+/// Default byte limit per frame (payload): a guest Tools reply with a
+/// 64 KiB file chunk (131072 hex characters) plus its envelope fits.
+pub const DEFAULT_MAX_FRAME: u32 = 256 * 1024;
 
 /// Error reading a frame.
 #[derive(Debug)]

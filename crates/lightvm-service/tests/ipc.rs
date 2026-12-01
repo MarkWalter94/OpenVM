@@ -1047,3 +1047,85 @@ async fn start_reply_waits_for_the_checks_while_the_connection_keeps_serving() {
     }
     svc.handle.shutdown().await;
 }
+
+/// A guest Tools call never keeps an IPC request waiting forever: past the
+/// deadline the client gets a stable `tools_timeout` error.
+#[tokio::test(flavor = "multi_thread")]
+async fn guest_tools_calls_have_a_bounded_deadline() {
+    use lightvm_proto::{
+        Caller, OperationId, ToolCall, ToolFileRequest, ToolRelativePath, ToolsConfig, VmAction,
+        VmRequest,
+    };
+    use lightvm_service::fakes::{FakeGuestTools, sample_config};
+    let guest = Arc::new(std::sync::Mutex::new(FakeGuestTools {
+        connected: true,
+        delay: Some(Duration::from_millis(1500)),
+        ..Default::default()
+    }));
+    let backend = FakeVmBackend {
+        guest_tools: Some(guest.clone()),
+        ..FakeVmBackend::default()
+    };
+    let mut engine = sample_engine(backend, MemoryAudit::default());
+    let mut vm_config = sample_config("tools");
+    vm_config.tools = ToolsConfig {
+        enabled: true,
+        files_transfer: true,
+        ..Default::default()
+    };
+    let vm_id = engine.create_vm(&Caller::User, vm_config).unwrap().id;
+    engine
+        .submit(
+            &Caller::User,
+            VmRequest {
+                operation_id: OperationId::new_v7(),
+                vm_id,
+                expected_run_id: None,
+                action: VmAction::Start,
+            },
+        )
+        .unwrap();
+    let run_id = engine.vm_status(&Caller::User, vm_id).unwrap().run_id.unwrap();
+    let dir = temp_dir("tools-deadline");
+    let mut cfg = config(&dir);
+    cfg.tools_deadline = Duration::from_millis(300);
+    let (handle, ui) = start(cfg, Box::new(engine), Box::new(FakeHost::default()))
+        .await
+        .expect("service start");
+    let svc = Svc {
+        handle,
+        ui,
+        calls: Calls::default(),
+        dir,
+    };
+    let (mut c, _) = connect_ui(&svc).await;
+    let started = std::time::Instant::now();
+    let m = tokio::time::timeout(
+        T,
+        c.request(Request::GuestTools {
+            vm_id,
+            run_id,
+            call: ToolCall::File {
+                request: ToolFileRequest::List {
+                    share: "outbox".into(),
+                    path: ToolRelativePath::new(vec![]).unwrap(),
+                },
+            },
+        }),
+    )
+    .await
+    .expect("no reply")
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_millis(1400), "waited for the guest");
+    match m {
+        ServerMessage::Error {
+            error: ReplyError::Operational(e),
+            ..
+        } => {
+            assert_eq!(e.code, ErrorCode::InfrastructureError);
+            assert!(!e.retryable);
+            assert_eq!(e.details.unwrap()["reason"], "tools_timeout");
+        }
+        other => panic!("{other:?}"),
+    }
+}

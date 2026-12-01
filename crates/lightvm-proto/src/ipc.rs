@@ -1004,6 +1004,29 @@ pub struct AgentVmView {
     /// = the VM runs without network for this session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_endpoints: Vec<AgentEndpointView>,
+    /// Host folders shared with the guest through LightVM Tools, in the
+    /// configured order (names only, never host paths), with what this
+    /// session was granted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_shares: Vec<AgentShareView>,
+}
+
+/// A configured Tools share as the agent sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentShareView {
+    /// Share name (also the Windows mapping name).
+    pub name: String,
+    /// The VM settings allow writing to it.
+    pub writable: bool,
+    /// This session may read it (`share.read` and the share granted).
+    pub granted: bool,
+    /// This session may write to it.
+    pub granted_write: bool,
+    /// Drive letter the Windows guest Tools are expected to map it to
+    /// (Z: downwards in configured order, never below G:). Expected
+    /// mapping, not verified in the guest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_drive: Option<String>,
 }
 
 /// A granted network endpoint as the agent sees it: what to use inside the

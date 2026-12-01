@@ -202,8 +202,29 @@ impl std::fmt::Debug for ToolFileReply {
     }
 }
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+/// Largest binary chunk of one guest file `write` or `read` (64 KiB, sent
+/// as at most 131072 hex characters).
+pub const TOOL_MAX_CHUNK_BYTES: u32 = 64 * 1024;
+/// Largest file one guest transfer may declare (4 GiB).
+pub const TOOL_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Hex characters of the largest chunk.
+const MAX_CHUNK_HEX: usize = TOOL_MAX_CHUNK_BYTES as usize * 2;
+
+fn check_hex(data: &str, what: &str) -> io::Result<()> {
+    if data.len() > MAX_CHUNK_HEX {
+        return Err(invalid(format!(
+            "{what} {} bytes above maximum {TOOL_MAX_CHUNK_BYTES}",
+            data.len().div_ceil(2)
+        )));
+    }
+    if !data.len().is_multiple_of(2) || !data.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid(format!("{what} is not an even-length hex string")));
+    }
+    Ok(())
 }
 
 impl ToolFileRequest {
@@ -258,12 +279,21 @@ impl ToolFileRequest {
         normalized.validate_guest()
     }
 
-    /// Inbox/outbox RPC is narrower than the guest's named host shares.
+    /// Inbox/outbox RPC is narrower than the guest's named host shares:
+    /// uploads only land in `inbox`; `list` and `read` see `inbox` and
+    /// `outbox`. Messages name the violated limit.
     pub fn validate_guest(&self) -> io::Result<()> {
         let root = |share: &str, path: &ToolRelativePath, write: bool| -> io::Result<()> {
             path.validate()?;
-            if (write && share != "inbox") || (!write && share != "outbox") {
-                return Err(invalid("guest file root denied"));
+            if write && share != "inbox" {
+                return Err(invalid(
+                    "guest file root denied: uploads go to share \"inbox\"",
+                ));
+            }
+            if !write && !matches!(share, "inbox" | "outbox") {
+                return Err(invalid(
+                    "guest file root denied: share must be \"inbox\" or \"outbox\"",
+                ));
             }
             Ok(())
         };
@@ -282,8 +312,13 @@ impl ToolFileRequest {
                 ..
             } => {
                 root(share, path, false)?;
-                if *length == 0 || *length > 16384 || path.components().is_empty() {
-                    return Err(invalid("invalid read bounds"));
+                if path.components().is_empty() {
+                    return Err(invalid("read needs a file path"));
+                }
+                if *length == 0 || *length > TOOL_MAX_CHUNK_BYTES {
+                    return Err(invalid(format!(
+                        "read length {length} outside 1..={TOOL_MAX_CHUNK_BYTES} bytes"
+                    )));
                 }
                 Ok(())
             }
@@ -292,31 +327,30 @@ impl ToolFileRequest {
                 path,
                 size,
                 sha256,
-                replace,
+                ..
             } => {
                 root(share, path, true)?;
-                if *replace
-                    || path.components().is_empty()
-                    || *size > 4 * 1024 * 1024 * 1024
-                    || sha256.len() != 64
-                    || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return Err(invalid("invalid guest transfer"));
+                if path.components().is_empty() {
+                    return Err(invalid("upload needs a file path"));
+                }
+                if *size > TOOL_MAX_FILE_BYTES {
+                    return Err(invalid(format!(
+                        "file size {size} above maximum {TOOL_MAX_FILE_BYTES}"
+                    )));
+                }
+                if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(invalid("sha256 must be 64 hex characters"));
                 }
                 Ok(())
             }
             Self::Write { transfer, data, .. } => {
                 token(transfer)?;
-                if data.len() > 32768
-                    || data.len() % 2 != 0
-                    || !data.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return Err(invalid("invalid chunk"));
-                }
-                Ok(())
+                check_hex(data, "chunk")
             }
             Self::Commit { transfer } | Self::Cancel { transfer } => token(transfer),
-            _ => Err(invalid("guest operation unavailable")),
+            Self::Mkdir { .. } | Self::Remove { .. } | Self::Rename { .. } => Err(invalid(
+                "guest operation unavailable: only list, read, begin, write, commit and cancel",
+            )),
         }
     }
 }
@@ -335,13 +369,7 @@ impl ToolFileReply {
                     }
                 }
             }
-            Self::Data { data, .. }
-                if data.len() > 32768
-                    || data.len() % 2 != 0
-                    || !data.bytes().all(|b| b.is_ascii_hexdigit()) =>
-            {
-                return Err(invalid("invalid reply chunk"));
-            }
+            Self::Data { data, .. } => check_hex(data, "reply chunk")?,
             Self::Transfer { transfer }
                 if transfer.is_empty()
                     || transfer.len() > 64

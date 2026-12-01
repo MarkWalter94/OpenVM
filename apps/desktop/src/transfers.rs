@@ -16,7 +16,8 @@ use sha2::{Digest, Sha256};
 
 use crate::service::{RequestStatus, ServiceCommand, ServiceState};
 
-const CHUNK: usize = 16384;
+/// One RPC chunk: the 64 KiB the guest Tools and the IPC frame accept.
+const CHUNK: usize = 64 * 1024;
 const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_FILES: usize = 16;
 type Result<T> = std::result::Result<T, String>;
@@ -495,6 +496,10 @@ impl Transfers {
                         .map(|()| reply.clone())
                         .map_err(|e| e.to_string()),
                 ),
+                // Commit receipt (size and SHA-256 checked by the guest).
+                Some(RequestStatus::Done(ToolReply::Committed { .. })) if !job.image => {
+                    Some(Ok(ToolFileReply::Ok))
+                }
                 Some(RequestStatus::Done(ToolReply::ClipboardImage { reply })) if job.image => {
                     Some(
                         reply

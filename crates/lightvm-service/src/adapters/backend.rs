@@ -2229,18 +2229,19 @@ impl BackendPort for QemuVmBackend {
             .ok_or_else(|| PublicError::unsupported("Tools are disabled for this VM"))?
             .control
             .call(command)
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::PermissionDenied => {
-                    PublicError::permission_denied("Tools permission denied")
-                }
-                std::io::ErrorKind::NotConnected => {
-                    PublicError::state_conflict("LightVM Tools are not connected in the guest")
-                }
-                std::io::ErrorKind::TimedOut => {
-                    PublicError::infrastructure("guest Tools did not answer in time")
-                }
-                _ => PublicError::infrastructure("guest Tools request failed"),
-            })
+            .map_err(crate::tool_transfers::channel_error)
+    }
+    fn tools_generation(&self, vm: VmId, run: RunId) -> Option<u64> {
+        self.run(vm, run).ok()?;
+        self.tools.get(&vm).map(|t| t.control.generation())
+    }
+    fn tools_reset(&mut self, vm: VmId, run: RunId) -> Result<(), PublicError> {
+        self.run(vm, run)?;
+        self.tools
+            .get(&vm)
+            .ok_or_else(|| PublicError::unsupported("Tools are disabled for this VM"))?
+            .reset();
+        Ok(())
     }
     fn image_tool(&self) -> Option<Arc<dyn ImageTool>> {
         Some(self.image_tool.clone())

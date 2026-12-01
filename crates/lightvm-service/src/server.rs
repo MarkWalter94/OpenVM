@@ -93,6 +93,8 @@ pub struct ServiceConfig {
     /// Shortest standing grant the UI may create (ADR-0039); the protocol
     /// minimum outside tests.
     pub standing_min_duration: Duration,
+    /// Longest wait for the reply of a guest Tools call ([`GUEST_TOOLS_DEADLINE`]).
+    pub tools_deadline: Duration,
 }
 
 impl ServiceConfig {
@@ -120,9 +122,15 @@ impl ServiceConfig {
             standing_min_duration: Duration::from_secs(u64::from(
                 lightvm_proto::MIN_STANDING_GRANT_S,
             )),
+            tools_deadline: GUEST_TOOLS_DEADLINE,
         }
     }
 }
+
+/// Longest wait of an IPC request for a guest Tools reply: the RPC deadline
+/// plus room for queued supervisor work. The MCP server waits longer (15 s),
+/// so the agent gets this stable error rather than a client timeout.
+pub const GUEST_TOOLS_DEADLINE: Duration = Duration::from_secs(12);
 
 /// Startup error.
 #[derive(Debug)]
@@ -1461,6 +1469,17 @@ async fn dispatch(
         Request::UpdateVm { vm_id, .. } => Some((*vm_id, false)),
         _ => None,
     };
+    // A guest Tools call never waits forever, whatever the supervisor queue
+    // or the guest do (the reply, if it comes later, is dropped).
+    let tools_deadline = matches!(
+        req,
+        Request::GuestTools { .. }
+            | Request::Agent {
+                call: AgentCall::GuestTools { .. },
+                ..
+            }
+    )
+    .then_some(shared.cfg.tools_deadline);
     let mut caller = caller_for(ctx.role);
     let mut agent_gate = None;
     let sup_req = match req {
@@ -1869,6 +1888,18 @@ async fn dispatch(
             ErrorCode::StateConflict,
             "service shutting down",
         ))),
+        () = async {
+            match tools_deadline {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending().await,
+            }
+        } => Err(ReplyError::Operational(
+            PublicError::infrastructure(
+                "guest Tools did not answer within the deadline (tools_timeout); the outcome is unknown",
+            )
+            .with_detail("reason", "tools_timeout")
+            .with_retryable(false),
+        )),
     };
     if r.is_ok()
         && let Some((vm_id, deleted)) = standing_vm

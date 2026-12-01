@@ -340,6 +340,12 @@ impl ToolsRun {
             None => self.files.stop_handle().suspend(),
         }
     }
+    /// Recovery without a guest reboot: both channels are closed (the
+    /// policy and credentials stay). The guest drops its transfers and
+    /// reconnects with backoff.
+    pub fn reset(&self) {
+        self.stop_handle().suspend();
+    }
     pub fn records(&self) -> Vec<FileRecord> {
         self.files.take_records()
     }

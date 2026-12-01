@@ -2818,6 +2818,41 @@
             "op",
             "request"
           ]
+        },
+        {
+          "description": "Host-side: cancel one inbox upload of this caller (`transfer`) or all\nof them (no `transfer`). The guest drops the partial file and frees\nits slot. Needs files.transfer.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "file_abort"
+            },
+            "transfer": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op"
+          ]
+        },
+        {
+          "description": "Host-side recovery: close both guest Tools channels of this run. The\nguest cancels all its transfers and reconnects by itself (no guest\nreboot). Needs any granted Tools capability.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "tools_reset"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op"
+          ]
         }
       ]
     },

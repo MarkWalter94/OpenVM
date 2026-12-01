@@ -943,6 +943,191 @@ pub struct FakeVmBackend {
     pub net_allowed: NetAllowed,
     /// ADR-0033: network records to report, injected by the test.
     pub net_records: Arc<Mutex<Vec<crate::engine::NetworkRecord>>>,
+    /// Guest Tools of every run (`None`: Tools unavailable).
+    pub guest_tools: Option<Arc<Mutex<FakeGuestTools>>>,
+}
+
+/// One upload held by [`FakeGuestTools`].
+#[derive(Clone, Debug, Default)]
+pub struct FakeTransfer {
+    /// Inbox path.
+    pub path: Vec<String>,
+    /// Declared size.
+    pub size: u64,
+    /// Declared SHA-256 (hex).
+    pub sha256: String,
+    /// Bytes received.
+    pub data: Vec<u8>,
+    /// `replace` asked at begin.
+    pub replace: bool,
+}
+
+/// Guest Tools of a run, in memory, behaving like the deployed TOOLS.EXE:
+/// 8 upload slots, sequential chunks, the SHA-256 checked at commit, an
+/// existing target refused at commit (`replace` ignored unless
+/// `honors_replace`), the generic `file_operation_refused` code for every
+/// file failure (the upload is then cancelled), uploads dropped on reset.
+#[derive(Debug, Default)]
+pub struct FakeGuestTools {
+    /// `false`: calls fail as `tools_disconnected`.
+    pub connected: bool,
+    /// Control connection generation (bumped by a reset or a reconnect).
+    pub generation: u64,
+    /// Inbox files by path.
+    pub inbox: BTreeMap<Vec<String>, Vec<u8>>,
+    /// Open uploads by transfer id.
+    pub transfers: BTreeMap<String, FakeTransfer>,
+    /// A newer guest that overwrites when asked.
+    pub honors_replace: bool,
+    /// Commits acknowledged without publishing the file.
+    pub lose_commits: bool,
+    /// Delay of every call (deadline tests).
+    pub delay: Option<std::time::Duration>,
+    /// Resets received.
+    pub resets: u32,
+    /// Operations received, in order (`list`, `begin`, `write`, ...).
+    pub log: Vec<String>,
+    /// Last transfer id handed out.
+    pub next: u64,
+}
+
+impl FakeGuestTools {
+    fn call(
+        &mut self,
+        command: lightvm_tools::control::Command,
+    ) -> Result<lightvm_proto::ToolReply, PublicError> {
+        use lightvm_proto::{ToolFileEntry, ToolFileReply as R, ToolFileRequest as Q, ToolReply};
+        use sha2::Digest;
+        if let Some(d) = self.delay {
+            std::thread::sleep(d);
+        }
+        if !self.connected {
+            return Err(crate::tool_transfers::channel_error(
+                std::io::ErrorKind::NotConnected.into(),
+            ));
+        }
+        let lightvm_tools::control::Command::File { request } = command else {
+            self.log.push("other".into());
+            return Ok(ToolReply::Error {
+                code: "unsupported".into(),
+            });
+        };
+        let refused = || ToolReply::File {
+            reply: R::Error {
+                code: "file_operation_refused".into(),
+            },
+        };
+        let file = |reply| ToolReply::File { reply };
+        Ok(match request {
+            Q::List { path, .. } => {
+                self.log.push("list".into());
+                let parent = path.components();
+                file(R::Entries {
+                    entries: self
+                        .inbox
+                        .iter()
+                        .filter(|(p, _)| p.len() == parent.len() + 1 && p.starts_with(parent))
+                        .map(|(p, data)| ToolFileEntry {
+                            name: p[parent.len()].clone(),
+                            directory: false,
+                            size: data.len() as u64,
+                        })
+                        .collect(),
+                })
+            }
+            Q::Read {
+                path,
+                offset,
+                length,
+                ..
+            } => {
+                self.log.push("read".into());
+                match self.inbox.get(path.components()) {
+                    Some(data) if offset <= data.len() as u64 => {
+                        let start = offset as usize;
+                        let end = (start + length as usize).min(data.len());
+                        file(R::Data {
+                            offset,
+                            data: lightvm_tools::protocol::encode(&data[start..end]),
+                            eof: end == data.len(),
+                        })
+                    }
+                    _ => refused(),
+                }
+            }
+            Q::Begin {
+                path,
+                size,
+                sha256,
+                replace,
+                ..
+            } => {
+                self.log.push("begin".into());
+                if self.transfers.len() >= 8 {
+                    return Ok(refused());
+                }
+                self.next += 1;
+                let id = format!("{:064x}", self.next);
+                self.transfers.insert(
+                    id.clone(),
+                    FakeTransfer {
+                        path: path.components().to_vec(),
+                        size,
+                        sha256,
+                        data: Vec::new(),
+                        replace,
+                    },
+                );
+                file(R::Transfer { transfer: id })
+            }
+            Q::Write {
+                transfer,
+                offset,
+                data,
+            } => {
+                self.log.push("write".into());
+                let bytes = lightvm_tools::protocol::decode(&data, 64 * 1024);
+                match (self.transfers.get_mut(&transfer), bytes) {
+                    (Some(t), Ok(bytes))
+                        if offset == t.data.len() as u64
+                            && bytes.len() as u64 <= t.size - offset =>
+                    {
+                        t.data.extend(bytes);
+                        file(R::Ok)
+                    }
+                    _ => {
+                        self.transfers.remove(&transfer);
+                        refused()
+                    }
+                }
+            }
+            Q::Commit { transfer } => {
+                self.log.push("commit".into());
+                let Some(t) = self.transfers.remove(&transfer) else {
+                    return Ok(refused());
+                };
+                let digest = lightvm_tools::protocol::encode(&sha2::Sha256::digest(&t.data));
+                if t.data.len() as u64 != t.size
+                    || !digest.eq_ignore_ascii_case(&t.sha256)
+                    || (self.inbox.contains_key(&t.path) && !(self.honors_replace && t.replace))
+                {
+                    return Ok(refused());
+                }
+                if !self.lose_commits {
+                    self.inbox.insert(t.path, t.data);
+                }
+                file(R::Ok)
+            }
+            Q::Cancel { transfer } => {
+                self.log.push("cancel".into());
+                match self.transfers.remove(&transfer) {
+                    Some(_) => file(R::Ok),
+                    None => refused(),
+                }
+            }
+            _ => refused(),
+        })
+    }
 }
 
 /// Allowed endpoints applied per VM by [`FakeVmBackend`].
@@ -1066,6 +1251,35 @@ impl VmBackend for FakeVmBackend {
 }
 
 impl BackendPort for FakeVmBackend {
+    fn tools_call(
+        &mut self,
+        _vm: VmId,
+        _run: RunId,
+        command: lightvm_tools::control::Command,
+    ) -> Result<lightvm_proto::ToolReply, PublicError> {
+        match &self.guest_tools {
+            Some(tools) => tools.lock().unwrap().call(command),
+            None => Err(PublicError::unsupported(
+                "guest Tools channel is not available",
+            )),
+        }
+    }
+    fn tools_generation(&self, _vm: VmId, _run: RunId) -> Option<u64> {
+        self.guest_tools
+            .as_ref()
+            .map(|t| t.lock().unwrap().generation)
+    }
+    fn tools_reset(&mut self, _vm: VmId, _run: RunId) -> Result<(), PublicError> {
+        let tools = self
+            .guest_tools
+            .as_ref()
+            .ok_or_else(|| PublicError::unsupported("guest Tools channel is not available"))?;
+        let mut t = tools.lock().unwrap();
+        t.resets += 1;
+        t.generation += 1;
+        t.transfers.clear();
+        Ok(())
+    }
     /// The fake runs every guest, whatever the host (service tests create
     /// x86 VMs on Apple Silicon too).
     fn guest_support(&self) -> vm_core::resources::GuestSupport {

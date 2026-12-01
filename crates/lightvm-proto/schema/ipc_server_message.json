@@ -253,6 +253,41 @@
         "port"
       ]
     },
+    "AgentShareView": {
+      "description": "A configured Tools share as the agent sees it.",
+      "type": "object",
+      "properties": {
+        "expected_drive": {
+          "description": "Drive letter the Windows guest Tools are expected to map it to\n(Z: downwards in configured order, never below G:). Expected\nmapping, not verified in the guest.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "granted": {
+          "description": "This session may read it (`share.read` and the share granted).",
+          "type": "boolean"
+        },
+        "granted_write": {
+          "description": "This session may write to it.",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "Share name (also the Windows mapping name).",
+          "type": "string"
+        },
+        "writable": {
+          "description": "The VM settings allow writing to it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "writable",
+        "granted",
+        "granted_write"
+      ]
+    },
     "AgentVmView": {
       "description": "A VM as seen by an agent session (no host details).",
       "type": "object",
@@ -297,6 +332,13 @@
         "state": {
           "description": "State.",
           "$ref": "#/$defs/VmState"
+        },
+        "tool_shares": {
+          "description": "Host folders shared with the guest through LightVM Tools, in the\nconfigured order (names only, never host paths), with what this\nsession was granted.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentShareView"
+          }
         },
         "vm_id": {
           "description": "VM.",
@@ -5569,6 +5611,13 @@
             "null"
           ]
         },
+        "sha256": {
+          "description": "SHA-256 declared for a guest inbox upload (begin, commit, cancel).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "share": {
           "type": [
             "string",
@@ -5882,6 +5931,54 @@
           "required": [
             "result",
             "code"
+          ]
+        },
+        {
+          "description": "Host receipt of a committed inbox upload: declared size and SHA-256\n(verified by the guest at commit). `verified` is `true` when a\nlisting after the commit showed the file with that size.",
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "string",
+              "const": "committed"
+            },
+            "sha256": {
+              "type": "string"
+            },
+            "size": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "verified": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "result",
+            "size",
+            "sha256",
+            "verified"
+          ]
+        },
+        {
+          "description": "Host result of `file_abort`: uploads cancelled.",
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "string",
+              "const": "aborted"
+            },
+            "transfers": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "result",
+            "transfers"
           ]
         }
       ]

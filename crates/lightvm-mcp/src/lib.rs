@@ -63,6 +63,31 @@ use crate::tools::{
     TypeOut, TypeParams, UiInvokeParams, UiTreeParams, VmListOut, VmOut, VmParams, VmStopParams,
 };
 
+/// Appends the named shares asked for to the purpose the user reads (a hint:
+/// the user grants shares in the approval), within the 512-character limit.
+fn with_share_hint(purpose: &str, shares: &[tools::ShareHint]) -> String {
+    let names: Vec<String> = shares
+        .iter()
+        .filter(|s| lightvm_proto::valid_tool_name(&s.name))
+        .take(32)
+        .map(|s| {
+            if s.write {
+                format!("{} (write)", s.name)
+            } else {
+                s.name.clone()
+            }
+        })
+        .collect();
+    if names.is_empty() {
+        return purpose.to_owned();
+    }
+    let hint = format!(" [shares requested: {}]", names.join(", "));
+    let room = 512usize.saturating_sub(hint.chars().count());
+    let mut out: String = purpose.chars().take(room).collect();
+    out.push_str(&hint);
+    out.chars().take(512).collect()
+}
+
 /// Only accepted MCP revision (ROADMAP 9; ADR-0021).
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V_2025_11_25;
 const SUPPORTED_VERSIONS: &[ProtocolVersion] = &[ProtocolVersion::V_2025_11_25];
@@ -1023,6 +1048,7 @@ impl Adapter {
         if purpose.is_empty() || purpose.chars().count() > 512 {
             return Err(ToolError::invalid("purpose must be 1..=512 characters"));
         }
+        let purpose = &with_share_hint(purpose, p.shares.as_deref().unwrap_or_default());
         // One request at a time: a second call while the first awaits the
         // service would replace its connection and state, and the first
         // request's background task would then close the second session.
@@ -1327,6 +1353,18 @@ impl Adapter {
                         name: e.name,
                         address: e.virtual_ip.to_string(),
                         port: e.port,
+                    })
+                    .collect()
+            }),
+            shares: (!v.tool_shares.is_empty()).then(|| {
+                v.tool_shares
+                    .into_iter()
+                    .map(|s| tools::ShareOut {
+                        name: s.name,
+                        writable: s.writable,
+                        granted: s.granted,
+                        granted_write: s.granted_write,
+                        expected_drive: s.expected_drive,
                     })
                     .collect()
             }),
@@ -1950,7 +1988,7 @@ impl Adapter {
                     run_id: p.run_id,
                     call: p.command,
                 },
-                Duration::from_secs(10),
+                Duration::from_secs(15),
             )
             .await?
         {
@@ -2003,6 +2041,26 @@ impl Adapter {
             "vm_baselines" => self.baselines(parse(args)?).await,
             "vm_logs" => self.logs(parse(args)?).await,
             "vm_guest_tools" => self.guest_tools(parse(args)?).await,
+            "vm_guest_files_abort" => {
+                let p: tools::FilesAbortParams = parse(args)?;
+                self.guest_tools(GuestToolsParams {
+                    vm_id: p.vm_id,
+                    run_id: p.run_id,
+                    command: lightvm_proto::ToolCall::FileAbort {
+                        transfer: p.transfer,
+                    },
+                })
+                .await
+            }
+            "vm_guest_tools_reset" => {
+                let p: tools::ToolsResetParams = parse(args)?;
+                self.guest_tools(GuestToolsParams {
+                    vm_id: p.vm_id,
+                    run_id: p.run_id,
+                    command: lightvm_proto::ToolCall::ToolsReset,
+                })
+                .await
+            }
             "vm_guest_exec" => {
                 let p: tools::GuestExecParams = parse(args)?;
                 self.guest_tools(GuestToolsParams {
@@ -2274,6 +2332,8 @@ mod tests {
             "vm_guest_exec",
             "vm_guest_exec_poll",
             "vm_guest_exec_cancel",
+            "vm_guest_files_abort",
+            "vm_guest_tools_reset",
         ] {
             assert!(names.contains(&n), "{n}");
         }
@@ -2308,5 +2368,21 @@ mod tests {
         for forbidden in ["vm_create", "vm_delete", "qmp_execute", "media_mount"] {
             assert!(!names.contains(&forbidden));
         }
+    }
+
+    #[test]
+    fn share_hints_are_added_to_the_purpose_within_its_limit() {
+        let hint = |name: &str, write| tools::ShareHint {
+            name: name.into(),
+            write,
+        };
+        assert_eq!(with_share_hint("build", &[]), "build");
+        assert_eq!(
+            with_share_hint("build", &[hint("src", false), hint("out", true), hint("../x", true)]),
+            "build [shares requested: src, out (write)]"
+        );
+        let long = with_share_hint(&"p".repeat(512), &[hint("src", true)]);
+        assert_eq!(long.chars().count(), 512);
+        assert!(long.ends_with("[shares requested: src (write)]"));
     }
 }

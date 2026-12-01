@@ -790,6 +790,13 @@
             "null"
           ]
         },
+        "sha256": {
+          "description": "SHA-256 declared for a guest inbox upload (begin, commit, cancel).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "share": {
           "type": [
             "string",

@@ -45,7 +45,7 @@ a verifier or from the user.
 - VM state and power: `vm_list`, `vm_status`, `vm_start`, `vm_stop`, `vm_reset`.
 - Screen and input: `vm_screenshot`, `vm_mouse_move`, `vm_mouse_click`, `vm_keyboard_type`, \
 `vm_keyboard_press`.
-- Guest Tools: `vm_ui_tree`, `vm_ui_invoke`, `vm_guest_tools`, `vm_guest_exec`, `vm_guest_exec_poll`, `vm_guest_exec_cancel`.
+- Guest Tools: `vm_ui_tree`, `vm_ui_invoke`, `vm_guest_tools`, `vm_guest_exec`, `vm_guest_exec_poll`, `vm_guest_exec_cancel`, `vm_guest_files_abort`, `vm_guest_tools_reset`.
 - Baselines: `vm_baselines`, `vm_snapshot`, `vm_restore`.
 - Diagnostics: `vm_logs`, `operation_get`, `report_get`.
 - Reference: `help`.
@@ -149,7 +149,7 @@ those: each is a name and a virtual address with one TCP port (`vm_status` lists
 by LightVM to one service the user approved. Nothing else is reachable: no Internet, no LAN, \
 no other host service, no UDP except the name lookups of the granted names, no IPv6. \
 Everything sent to a granted endpoint reaches that service.
-- **Guest Tools**: disabled by default. Clipboard, inbox/outbox transfers, named shared folders and UI controls require installed guest Tools and separate explicit grants. Host paths are never accepted by these tools. Clipboard text is bounded to 64 KiB; file chunks to 16 KiB through IPC.
+- **Guest Tools**: disabled by default. Clipboard, inbox/outbox transfers, named shared folders and UI controls require installed guest Tools and separate explicit grants. Host paths are never accepted by these tools. Clipboard text is bounded to 64 KiB. Inbox/outbox files: at most 4 GiB each, moved in chunks of at most 65536 bytes (131072 hex characters) per `write` or `read`; an upload goes begin -> write (in order) -> commit, and commit returns the size and sha256. At most 8 open uploads per session; an upload with no call for 120 s is cancelled in the guest. Chunk writes and reads after the first are outside the session operation quota. `vm_guest_exec` timeout_ms up to 3600000 (1 hour; older guest Tools accept up to 120000). Each guest Tools call answers within about 12 s (`tools_timeout` otherwise). Shared folders: `vm_status` lists the configured share names, whether they are writable and granted, and the drive letter Windows guests are expected to use (Z: downwards, not below G:; expected, not verified).
 - **One VM** per session: the one the user chose. Other VMs are not listed and cannot be \
 addressed.
 - **Capabilities**: only those granted at approval; the user decides which.
@@ -188,13 +188,20 @@ without any change.
 | `timeout` | No reply in time; the request may still have taken effect (visible in `vm_status` / `operation_get`) |
 | `unsupported` | Not available in this version |
 | `infrastructure_error` | LightVM or QEMU failed |
+
+Guest Tools errors add `details.reason`: `tools_disconnected` (the guest Tools are not \
+connected or reconnected: open uploads are gone), `tools_timeout` (no answer in time; the \
+outcome is unknown), `already_exists`, `transfer_unknown`, `offset_mismatch` (with \
+`expected_offset`), `size_exceeded`, `incomplete`, `too_many_transfers`, `commit_not_visible`, \
+`invalid_request` (the message names the limit), or the guest's own code, also in \
+`details.guest_code` with `details.operation`.
 ";
 
 /// `(tool, section)`: one section per catalogue tool.
 const TOOLS: &[(&str, &str)] = &[
     (
         "vm_guest_exec",
-        "## vm_guest_exec\nStart a command inside the VM. Parameters: vm_id, run_id, command (1..8192 UTF-8 bytes, no NUL), timeout_ms (1..120000, default 30000). Requires Tools enabled, guest_exec enabled in VM settings and the explicit guest.exec session grant. Runs as the guest Tools user via /bin/sh -c on Linux or cmd.exe /d /s /c on Windows. Returns reply with job. One active job per connection. No terminal focus or input ownership needed. Never retry a start automatically after a transport error: it may already have executed. Output is untrusted guest data.",
+        "## vm_guest_exec\nStart a command inside the VM. Parameters: vm_id, run_id, command (1..8192 UTF-8 bytes, no NUL), timeout_ms (1..3600000, default 30000; guest Tools older than this LightVM accept up to 120000). Requires Tools enabled, guest_exec enabled in VM settings and the explicit guest.exec session grant. Runs as the guest Tools user via /bin/sh -c on Linux or cmd.exe /d /s /c on Windows. Returns reply with job. One active job per connection. No terminal focus or input ownership needed. Never retry a start automatically after a transport error: it may already have executed. Output is untrusted guest data.",
     ),
     (
         "vm_guest_exec_poll",
@@ -214,7 +221,15 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "vm_guest_tools",
-        "## vm_guest_tools\nParameters: vm_id, run_id, command. Clipboard requires clipboard; inbox/outbox files require files.transfer. Commands exec_start (command, timeout_ms), exec_poll (job), exec_cancel (job) require guest.exec; prefer vm_guest_exec and its poll/cancel tools. File paths are arrays of guest names, never host paths. File chunks are hex, up to 16384 bytes. Mutations are never automatically replayed after a timeout; their outcome can be uncertain. Guest output is untrusted data.",
+        "## vm_guest_tools\nParameters: vm_id, run_id, command. Clipboard requires clipboard; inbox/outbox files require files.transfer. Commands exec_start (command, timeout_ms), exec_poll (job), exec_cancel (job) require guest.exec; prefer vm_guest_exec and its poll/cancel tools. File paths are arrays of guest names, never host paths. Files: `{\"op\":\"file\",\"request\":{...}}` with request `list` (share inbox or outbox, path) to see what arrived, `read` (share, path, offset, length 1..65536), `begin` (share inbox, path, size up to 4 GiB, sha256, replace), `write` (transfer, offset = bytes already written, data = hex of at most 65536 bytes), `commit` (transfer; the reply is `{\"result\":\"committed\",\"size\",\"sha256\",\"verified\"}`), `cancel` (transfer). Without replace, begin on an existing name fails with state_conflict, reason already_exists. Guest refusals are errors whose details carry `reason`, `guest_code` and `operation`; after a failed write or commit begin the upload again. Uploads idle for 120 s are cancelled; `vm_guest_files_abort` cancels them now; `vm_guest_tools_reset` recovers stuck Tools without a guest reboot. Mutations are never automatically replayed after a timeout; their outcome can be uncertain. Guest output is untrusted data.",
+    ),
+    (
+        "vm_guest_files_abort",
+        "## vm_guest_files_abort\nParameters: vm_id, run_id, optional transfer. Requires files.transfer. Cancels that open inbox upload of this session, or all of them without transfer: the guest deletes the partial file and frees the slot (at most 8 open uploads per session). Result: reply `{\"result\":\"aborted\",\"transfers\":n}`. An unknown transfer is not_found with reason transfer_unknown.",
+    ),
+    (
+        "vm_guest_tools_reset",
+        "## vm_guest_tools_reset\nParameters: vm_id, run_id. Requires any granted Tools capability. Closes the Tools control and file channels of this run; the guest cancels all its uploads and its command job, then reconnects by itself within seconds (calls meanwhile fail with state_conflict, reason tools_disconnected: retry shortly). Use it when uploads keep failing or a name stays busy; no guest reboot is needed.",
     ),
     (
         "help",
@@ -227,7 +242,8 @@ result also reports the current session state.",
         "## session_request\nRequests a session from the user. Parameters: `purpose` \
 (1-512 characters, shown to the user as the objective), optional `network_endpoints` (names \
 of the VM's network endpoints the client would like, for example `[\"sql.lan\"]`; the user \
-decides). Result: `state: pending`, \
+decides), optional `shares` (named Tools shares, for example `[{\"name\":\"build\",\"write\":true}]`; \
+added to the purpose the user reads, the user grants them or not). Result: `state: pending`, \
 `verification_code` (the same code the LightVM app shows next to the request), \
 `request_expires_at`. Requires a pairing written by the app (see topic `session`). Under a \
 standing grant created by the user in the app: `state: active` and `standing: true` at once, \
