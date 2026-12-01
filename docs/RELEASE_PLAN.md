@@ -127,7 +127,7 @@ Workspace status (2026-10-10, Windows 11 host with Rust 1.99.0 MSVC): `cargo fmt
 
 ## R6 backlog from real agent use (Vista x86 guest)
 
-Items from a day of agent-driven work in an imported Windows Vista guest. Fixed items point to their evidence; the rest is open. Branch `wip` holds unfinished work on items 10–13 (written by agents that were stopped; not compiled or reviewed since): it is the starting point for those items, to be checked and merged into `main`.
+Items from a day of agent-driven work in an imported Windows Vista guest. Fixed items point to their evidence; the rest is open.
 
 | # | Item | Status |
 | --- | --- | --- |
@@ -140,11 +140,11 @@ Items from a day of agent-driven work in an imported Windows Vista guest. Fixed 
 | 6 | Bulk transfer: folders or archives, larger chunks | 64 KiB chunks in `R6-11` (20 MB in 4.7 s on Vista, commit no longer times out); folder upload open (shared folders are the intended path) |
 | 6-bis | Declared limits, specific errors, commit receipt, inbox stat/list | `R6-11` |
 | 8 | Guest UI inspection to read control values instead of screenshots | `vm_ui_tree` and `vm_ui_invoke` exist (ADR-0036); missing: a run on VB6 controls in the Vista guest with `ui_inspect` enabled |
-| 9 | Wait primitives: window/text appears, process ends | open, not started (planned as MCP tools on top of `vm_ui_tree` and `exec_poll`) |
-| 10 | Keyboard: documented reliable combinations (Ctrl+A in VB6 TextBox), Unicode text via Tools | in progress on branch `wip`: `type_text` Tools call and MCP `vm_guest_type_text`, qcode aliases (`period` → `dot`), keyboard help; missing: build and test check, review, real Vista run |
-| 11 | Guest clock sync on Tools reconnect | in progress on branch `wip`: host-only `clock_set` at each connection and every 10 minutes, `tools.clock_sync` setting, drift in the agent view; QEMU `-rtc` left unchanged (findings in `R6-13`); missing: build and test check, review, real Vista run |
-| 12 | Endpoint allowlist: host names mapped to approved endpoints | in progress on branch `wip`: `NetworkEndpoint.aliases` (up to 8) resolved by the guest DNS, field in the VM settings; missing: build and test check, review, real Windows guest run |
-| 13 | Summary of connections refused by the allowlist | in progress on branch `wip`: bounded per-run summary of refused destinations and DNS names in the VM status and agent view, audit at run end, dashboard line; missing: build and test check, review, real guest run |
+| 9 | Wait primitives: window/text appears, process ends | `R6-14`: MCP `vm_wait_ui` (element appears or disappears) and `vm_guest_exec_wait` (job ends), polling in the adapter; missing: real guest run |
+| 10 | Keyboard: documented reliable combinations (Ctrl+A in VB6 TextBox), Unicode text via Tools | `R6-13`: `type_text` Tools call and MCP `vm_guest_type_text`, qcode aliases (`period` → `dot`), keyboard help; missing: real Vista run |
+| 11 | Guest clock sync on Tools reconnect | `R6-13`: host-only `clock_set` at each connection and every 10 minutes, `tools.clock_sync` setting, drift in the agent view; QEMU `-rtc` left unchanged (findings recorded); missing: real Vista run |
+| 12 | Endpoint allowlist: host names mapped to approved endpoints | `R6-12`: `NetworkEndpoint.aliases` (up to 8) resolved by the guest DNS, field in the VM settings; missing: real Windows guest run |
+| 13 | Summary of connections refused by the allowlist | `R6-12`: bounded per-run summary of refused destinations and DNS names in the VM status, agent view and MCP `vm_status`, audit at run end, Dashboard line; missing: real guest run |
 | 14 | Official CLI distributed with LightVM, stable documented errors | open |
 | 15 | Convenience snapshot before tests and quick restore | open (user snapshots exist, ADR-0032) |
 | 16 | Screenshot crop and scale in the tool | open |
