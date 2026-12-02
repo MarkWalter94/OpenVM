@@ -148,6 +148,8 @@ Items from a day of agent-driven work in an imported Windows Vista guest. Fixed 
 | 14 | Official CLI distributed with LightVM, stable documented errors | open |
 | 15 | Convenience snapshot before tests and quick restore | open (user snapshots exist, ADR-0032) |
 | 16 | Screenshot crop and scale in the tool | open |
+| 17 | Monitoring of running VMs from the notification area: a tray icon lists every running VM (started by the user or by an agent, with the session and run it belongs to); a double click opens the live console of that VM, to watch it and interact with it. On a VM driven by an agent, viewing is always allowed; interacting is an explicit user takeover that pauses the agent's input, is recorded in the audit and in the session report, and gives control back on request | open |
+| 18 | **High priority.** Faster input with feedback: input tools return when the guest has received the input, with a result the agent can use instead of waiting a fixed time before a screenshot (screen changed or not, small capture of the changed area, focused element when the Tools are connected). Typing is slow because `vm_keyboard_type` sends one full authenticated operation to the supervisor per character, followed by a fixed 30 ms pause (`type_delay`), and clicks and key presses add fixed pauses of 20–60 ms: measure where the time goes, send text in batches, remove the fixed pauses where the guest does not need them, and prefer `vm_guest_type_text` when the Tools are connected | open |
 
 ## Open decisions
 
