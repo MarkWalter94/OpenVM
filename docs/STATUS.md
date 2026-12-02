@@ -1,16 +1,32 @@
 # Project status
 
-Last updated: 2026-10-18
+Last updated: 2026-12-02
 
 Operational document required by section 17 of `docs/ROADMAP.md`: current phase, impediments and progress. **This file does not change the Definition of Done (section 11), the scope or the exit criteria.** A status reported here does not count as verification: the evidence is in `docs/verification/`.
 
 ## Current phase
 
-**F0 — Feasibility and decisions: under review** (roadmap, sections 10 and 15, step 6). The review `docs/verification/F0-09-evidence-review.md` concludes that the exit criterion is met with published deviations on the first Windows host, but F0 is **not yet closed**: the pending items listed below remain. The F0 tests concern feasibility spikes. The F1 work started in parallel is described in the section "F1 work started in parallel": some F1 product capabilities are `verified on hardware` on the first host, but none counts towards the F1 exit criterion until F0 is closed.
+**Formally F0 — Feasibility and decisions: under review** (roadmap, sections 10 and 15, step 6). The review `docs/verification/F0-09-evidence-review.md` concludes that the exit criterion is met with published deviations on the first Windows host, but F0 is **not yet closed**: P-4 (physical keyboard) and the Windows part of P-5 (second user) remain. Section 10 rule: no later phase can declare its exit criterion before the previous one is closed.
 
-Classification used for each capability (section 16, item 6): `implemented`, `verified in simulation/test`, `verified on hardware`, `not verified`. The F1 product capabilities are `verified on hardware` or `verified in simulation/test` according to the F1 table below (F1 files); the feasibility tests on hardware are listed in the F0 files.
+**In practice** the work, started in parallel at the owner's request, covers every MVP phase (F1–F6) and the later milestones R1, R2b, R2c and R6. Most capabilities are implemented and verified in test or on hardware on the first Windows host; what keeps each phase open is listed in the overview below and detailed in the sections that follow.
 
-Section 10 rule: F1 starts after the F0 exit criterion. The F1 work started in parallel cannot be used to declare an F1 exit criterion before F0 is closed.
+| Phase | Where it stands | What keeps it open |
+| --- | --- | --- |
+| F0 | exit criterion met with deviations (`F0-09`) | P-4 physical keyboard; P-5 Windows part |
+| F1 | every exit item run with a positive outcome on the first host (`F1-03`, 20 real cycles also through the service) | F0 not closed; CI never run on GitHub (F1-02); cold start and RDP (F1-16, F1-18) |
+| F2 | dashboard, wizard, console through the supervisor, media, settings, experimental installer: verified on hardware through the service and headless | a user following `USER_GUIDE.md`; IT/US keyboard and resize by hand; screen reader, DPI, multi-monitor; installer on a clean machine |
+| F3 | baseline and restore: 30/30 cycles on real QEMU, crash recovery at every critical point | a human driving the baseline screen on an installed system |
+| F4 | agent sessions, input ownership, pause/revoke, Emergency Stop: verified on real QEMU | a human driving the sessions UI; real host sleep/resume |
+| F5 | MCP adapter and reports; fixture 10/10; **two real LLM clients passed** (`F5-04`) | a real agent through the UI (`F5-02`) |
+| F6 | migrations, re-probe, disk full, resume, SBOM, licences: verified in test; experimental Windows ZIP built and installed on the development host | **code signing and independent review not available (ADR-0020): release blocked**; two physical hosts; clean machine |
+| R1 | filtered Internet, first increment: real Linux guest, product path, packaged supervisor crash, Windows PE HTTPS and PAC verified on hardware | real VPN, host route changes, installed Windows browser, rebinding through the product resolver; website identity on shared IPs is a declared limit |
+| R2a | not started | physical Linux host with KVM |
+| R2b | macOS Apple Silicon: product host layer and Windows 11 ARM64 up to Windows Setup | installation, OOBE, baseline; release hashes |
+| R2c | Windows guest profiles up to the first Setup page; Windows Vista x86 (imported) and Windows 11 x64 (installed) run through R6 | an installation through the wizard for each Windows system; XP, 7, 8.1 media |
+| R3, R4, R5 | not started | after the earlier milestones (section 12) |
+| R6 | VMware import, user snapshots, LightVM Tools, guest network, Windows 11 x64 with TPM, UI inspection, standing grant, backlog from real agent use: implemented, most of it verified on real guests | open items in the R6 sections below and in the R6 backlog of `RELEASE_PLAN.md` (items 14–18; **item 18, fast input with feedback, high priority**) |
+
+Classification used for each capability (section 16, item 6): `implemented`, `verified in simulation/test`, `verified on hardware`, `not verified`.
 
 ## F0 steps (section 15)
 
@@ -232,8 +248,13 @@ The clean-source ZIP alpha.20261017.3 contains the exact tested components;
 build, SBOM/scan and installation/service/uninstallation checks passed
 (`F6-04`). It remains unsigned and unqualified on a clean Windows machine.
 
+Installed Windows Tools run on the imported Windows Vista x86 guest: guest
+command execution with a VB6 build (`R6-08`), transfers and shared folders
+(`R6-11`), Unicode typing, clock sync and UI inspection of VB6 controls
+(`R6-13`, `R6-14`). Other Windows releases are not qualified.
+
 **Tools remain incomplete.** USB capture/redirection and verified detach,
-installed Windows Tools, Linux desktop/CD automount compatibility beyond
+Linux desktop/CD automount compatibility beyond
 the tested Xfce session, external native drag, Wayland image clipboard,
 WPF UI Automation and clean-machine package
 qualification remain open. Snapshot flush is implemented, but filesystem
@@ -339,7 +360,7 @@ Started on 2026-10-15 at the owner's request (ROADMAP 12, R6; declared exception
 | NAT with a real Linux guest (stack level) | R6-06 §4 | verified on hardware (Windows, WHPX): host and Internet reached |
 | Product command lines (NAT, supervisor network) under WHPX, post-start check | `qemu-backend` `tests/real_qemu.rs::real_network_modes`, R6-06 §5 | verified on hardware (Windows, WHPX) |
 | End to end through the product (agent session, Ubuntu live desktop) | `lightvm-service` `tests/f4_real.rs::e2e_real_qemu_network_endpoints`, R6-06 §6 | partial: grant, attached stack, allowed set, audit with the session and revocation verified on hardware; guest traffic through a product-started stack not observed (guest UI automation at 2 GiB on a shared host) |
-| Windows guest client reaching a WCF service and SQL Server through the allowlist (the real case) | — | not verified |
+| Windows guest client reaching a WCF service and SQL Server through the allowlist (the real case) | origin of `R6-11`; `R6-12` | partial: a VB6 application in the Vista x86 guest worked against SQL Server on the host during real agent use, not recorded as a verification; host-name aliases and the summary of refused attempts verified on the Vista guest (`R6-12`); WCF not tried |
 
 ## R6 work: standing grant, unattended agent access (ADR-0039)
 
@@ -354,9 +375,9 @@ Started on 2026-11-18 at the owner's request (declared exception to ROADMAP sect
 | App: Agents page, creation form, indicator, notice at start, pairing file kept and rewritten | `lightvm-desktop` `tests/standing_ui.rs` (10 tests), `src/service.rs` unit tests | verified in simulation/test |
 | Real QEMU cycle: three renewals, LightVM restart in the middle, VM still running, revocation | `tests/standing_grant_real.rs`, R6-10 §3 | verified on hardware (Windows, WHPX): three renewals without a click, LightVM restart in the middle, VM running between sessions, revocation in 0.88 s with the VM running |
 
-## R6 work: Tools transfers and shared folders after real agent use
+## R6 work: backlog from real agent use (Vista x86 guest)
 
-A day of agent-driven work in an imported Windows Vista x86 guest (VB6 builds, application against SQL Server through the endpoint allowlist, about 40 GUI scenarios) exposed hanging Tools calls, uploads that failed silently or could only be recovered by rebooting the guest, a 120 s `exec` cap, slow 16 KiB chunks and unusable shared folders. The idle reset of the Tools channel is fixed by R6-09; the rest by R6-11. Evidence: `docs/verification/R6-11-tools-transfers-shares.md`.
+A day of agent-driven work in an imported Windows Vista x86 guest (VB6 builds, application against SQL Server through the endpoint allowlist, about 40 GUI scenarios) exposed hanging Tools calls, uploads that failed silently or could only be recovered by rebooting the guest, a 120 s `exec` cap, slow 16 KiB chunks, unusable shared folders, no way to wait for the guest, unreliable typing and a guest clock off by one hour. The idle reset of the Tools channel is fixed by R6-09; transfers and shares by R6-11; endpoint aliases and refused attempts by R6-12; Unicode typing, clock sync and key names by R6-13; wait primitives and VB6 UI inspection by R6-14. The item list with its status is the R6 backlog of `docs/RELEASE_PLAN.md`; items 14–18 are open (CLI, convenience snapshot, screenshot crop, VM monitor in the notification area, **fast input with feedback, high priority**).
 
 | Item | Evidence | Declared outcome |
 | --- | --- | --- |
@@ -365,6 +386,10 @@ A day of agent-driven work in an imported Windows Vista x86 guest (VB6 builds, a
 | Guest: share remapping, file-channel retry, PROPFIND properties, concurrent WebDAV, single instance, inbox replace and codes, slot expiry | i686 package build (`build.py`), native tests on x64 and i686 | verified in simulation/test |
 | Real Vista x86 guest: share mapping, remap, idle, 20 MB both ways, 64 KiB inbox upload (4.3 MB/s), `already_exists`, abort, reset, 132 s `exec`; fixes for WebDAV request bodies left unread (writes failed) and a commit flush that outlasted the deadline | R6-11 "Real guest re-run" | verified on real guest; `cmd >` redirection to the share unreliable on Vista |
 | TOOLS.PY with the same semantics | `packaging/tools/test_guest.py`, `test_exec.py` in WSL Ubuntu | verified in simulation/test |
+| Endpoint host-name aliases resolved by the guest DNS; bounded summary of refused attempts in the VM status, agent view, MCP `vm_status` and Dashboard | `R6-12` | verified in test and on the real Vista guest (alias through the search suffix; NetBIOS, DNS names and TCP SYN in the summary); the Dashboard line refreshes only with the VM list |
+| Unicode typing through Tools (`vm_guest_type_text`), guest clock sync at each Tools connection and every 10 minutes, key aliases | `R6-13` | verified on the real Vista guest (accented text and € into a VB6 TextBox, clock one hour behind set to the host time); characters outside the guest code page become `?`; key aliases through real QEMU and the MCP tools from a real client not verified |
+| Wait primitives `vm_wait_ui` and `vm_guest_exec_wait` | `R6-14` | verified in test; not run through an approved MCP session on the guest |
+| UI inspection of VB6 controls (`vm_ui_tree`, `vm_ui_invoke`) | `R6-14` | verified on the real Vista guest after fixing the control types: window, buttons, TextBox value and focus, `set_value`, `invoke`; VB6 Labels are windowless and invisible to UI Automation |
 
 ## R2c work: Windows guests
 
@@ -406,7 +431,7 @@ Started on 2026-10-12 at the owner's request (ADR-0028, Accepted on 2026-10-12 w
 | `docs/COMPATIBILITY.md` | Windows 11 row → Linux "experimental" with the F0 data; Ubuntu row "not verified"; completed in commit `aa04ccd` |
 | `docs/TESTING.md` | F0 measurements recorded; egui_kittest tested; completed in commit `aa04ccd`; F1-18 measurements missing |
 | `docs/RELEASE_PLAN.md` | F0 backlog with outcomes; F1 backlog with per-item progress |
-| `docs/adr/` | 21 ADRs Accepted, of which 0016 conditional on user confirmation and 0021, 0023 partially accepted; ADRs Proposed or partially open on 2026-10-10: 0015 part A (Linux, R2a), 0017 (per-VM limits accepted; host thresholds and full storage in F3); accepted on 2026-10-10: 0015 part B, 0016, 0020, 0022, 0026; ADR-0027 (Windows guest hardware profiles) Accepted on 2026-10-12 with evidence pending |
+| `docs/adr/` | 39 ADRs (0001–0039); still Proposed or partially open: 0015 part A (Linux, R2a), 0017 (host thresholds and full storage), 0021 and 0023 partially accepted; Accepted with evidence pending: 0027, 0028, 0034, 0035, 0036, 0037; open decisions in `docs/RELEASE_PLAN.md` |
 
 ## Impediments and open points
 
@@ -442,3 +467,4 @@ Full list with origin in `docs/verification/F0-09-evidence-review.md` §8.
 | U-9 | Decide on the fix for the local MSVC environment | I-7 — on the current host the MSVC x64 component was added to VS 2022 (2026-10-10) |
 | U-10 | Optional, as administrator: query the NTFS quotas | ADR-0017 |
 | U-11 | Optional and not valid for the matrix: nested KVM probe in WSL | integration only |
+| U-12 | Approve in the app an MCP agent session on the Vista guest, so that `vm_wait_ui`, `vm_guest_exec_wait`, `vm_guest_type_text` and the clock tools run from a real client | R6 backlog items 9 and 10 (`R6-13`, `R6-14`) |
