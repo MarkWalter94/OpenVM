@@ -24,7 +24,7 @@ Operational document required by section 17 of `docs/ROADMAP.md`: current phase,
 | R2b | macOS Apple Silicon: product host layer and Windows 11 ARM64 up to Windows Setup | installation, OOBE, baseline; release hashes |
 | R2c | Windows guest profiles up to the first Setup page; Windows Vista x86 (imported) and Windows 11 x64 (installed) run through R6 | an installation through the wizard for each Windows system; XP, 7, 8.1 media |
 | R3, R4, R5 | not started | after the earlier milestones (section 12) |
-| R6 | VMware import, user snapshots, LightVM Tools, guest network, Windows 11 x64 with TPM, UI inspection, standing grant, backlog from real agent use: implemented, most of it verified on real guests | open items in the R6 sections below and in the R6 backlog of `RELEASE_PLAN.md` (items 14–18; **item 18, fast input with feedback, high priority**) |
+| R6 | VMware import, user snapshots, LightVM Tools, guest network, Windows 11 x64 with TPM, UI inspection, standing grant, backlog from real agent use: implemented, most of it verified on real guests | open items in the R6 sections below and in the R6 backlog of `RELEASE_PLAN.md` (items 14–20; **item 18, fast input with feedback, high priority**) |
 
 Classification used for each capability (section 16, item 6): `implemented`, `verified in simulation/test`, `verified on hardware`, `not verified`.
 
@@ -377,7 +377,7 @@ Started on 2026-11-18 at the owner's request (declared exception to ROADMAP sect
 
 ## R6 work: backlog from real agent use (Vista x86 guest)
 
-A day of agent-driven work in an imported Windows Vista x86 guest (VB6 builds, application against SQL Server through the endpoint allowlist, about 40 GUI scenarios) exposed hanging Tools calls, uploads that failed silently or could only be recovered by rebooting the guest, a 120 s `exec` cap, slow 16 KiB chunks, unusable shared folders, no way to wait for the guest, unreliable typing and a guest clock off by one hour. The idle reset of the Tools channel is fixed by R6-09; transfers and shares by R6-11; endpoint aliases and refused attempts by R6-12; Unicode typing, clock sync and key names by R6-13; wait primitives and VB6 UI inspection by R6-14. The item list with its status is the R6 backlog of `docs/RELEASE_PLAN.md`; items 14–18 are open (CLI, convenience snapshot, screenshot crop, VM monitor in the notification area, **fast input with feedback, high priority**).
+A day of agent-driven work in an imported Windows Vista x86 guest (VB6 builds, application against SQL Server through the endpoint allowlist, about 40 GUI scenarios) exposed hanging Tools calls, uploads that failed silently or could only be recovered by rebooting the guest, a 120 s `exec` cap, slow 16 KiB chunks, unusable shared folders, no way to wait for the guest, unreliable typing and a guest clock off by one hour. The idle reset of the Tools channel is fixed by R6-09; transfers and shares by R6-11; endpoint aliases and refused attempts by R6-12; Unicode typing, clock sync and key names by R6-13; wait primitives and VB6 UI inspection by R6-14. The item list with its status is the R6 backlog of `docs/RELEASE_PLAN.md`; items 14–20 are open (CLI, convenience snapshot, screenshot crop, VM monitor in the notification area, **fast input with feedback, high priority**, outdated guest Tools reported, Tools connection lost after downloads).
 
 | Item | Evidence | Declared outcome |
 | --- | --- | --- |
