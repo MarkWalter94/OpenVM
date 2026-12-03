@@ -19,9 +19,21 @@ no-default-features = false
 feature-depth = 1
 
 [advisories]
-# RustSec database; no exceptions. A vulnerable version is not frozen
-# to comply with the text (ROADMAP 17).
-ignore = []
+# RustSec database. A vulnerable version is not frozen to comply with the
+# text (ROADMAP 17): vulnerabilities and unsound code have no exceptions.
+# Exceptions below are "unmaintained" notices only, each with a reason and
+# the condition that removes it.
+ignore = [
+    # zbus_names, zvariant, zvariant_derive: merged into zbus 6, no longer
+    # maintained as standalone crates. Reached only through the Linux
+    # accessibility path of the UI (egui-winit -> accesskit_winit ->
+    # accesskit_unix -> zbus 5 / atspi). Every published accesskit_unix,
+    # up to 0.24.1, still requires zbus 5, so no update removes them.
+    # Remove these entries when accesskit moves to zbus 6.
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names via accesskit_unix (zbus 5); no release on zbus 6" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant via accesskit_unix (zbus 5); no release on zbus 6" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via accesskit_unix (zbus 5); no release on zbus 6" },
+]
 
 [licenses]
 # Only permissive licences compatible with MIT distribution of the binary.
