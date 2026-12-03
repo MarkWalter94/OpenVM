@@ -379,8 +379,8 @@ fn accept_loop(listener: TcpListener, state: Arc<State>, secret: Secret, vm: Str
             };
             let mut auth =
                 crate::wire_io::Wire::new(&mut stream, Instant::now() + RPC_TIMEOUT, cancelled);
-            let hello = protocol::read::<_, Hello>(&mut auth)?
-                .ok_or_else(|| invalid("hello required"))?;
+            let hello =
+                protocol::read::<_, Hello>(&mut auth)?.ok_or_else(|| invalid("hello required"))?;
             if !secret.authenticate(&hello, &vm, &run) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }

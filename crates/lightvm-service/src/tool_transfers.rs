@@ -192,10 +192,9 @@ pub fn guest_file_error(code: &str, op: &str) -> PublicError {
             ErrorCode::InvalidArgument,
             "the uploaded data does not match the declared size or sha256",
         ),
-        "no_space" | "disk_full" | "resource_limit" | "directory_limit" | "too_many_transfers" => (
-            ErrorCode::ResourceLimit,
-            "a guest Tools limit was reached",
-        ),
+        "no_space" | "disk_full" | "resource_limit" | "directory_limit" | "too_many_transfers" => {
+            (ErrorCode::ResourceLimit, "a guest Tools limit was reached")
+        }
         "file_transfer_active" | "busy" => (
             ErrorCode::VmBusy,
             "the guest Tools are busy with a file transfer",

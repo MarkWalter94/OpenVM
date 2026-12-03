@@ -590,13 +590,22 @@ fn a_new_authenticated_connection_takes_over_and_fails_the_in_flight_call() {
     let _: lightvm_tools::server::Welcome = protocol::read(&mut new).unwrap().unwrap();
     let error = call.join().unwrap().unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
-    assert_eq!(error.to_string(), lightvm_tools::control::TOOLS_DISCONNECTED);
-    assert!(start.elapsed() < Duration::from_secs(2), "waited for the deadline");
+    assert_eq!(
+        error.to_string(),
+        lightvm_tools::control::TOOLS_DISCONNECTED
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "waited for the deadline"
+    );
     assert!(server.generation() > generation);
     // The old socket is closed by the host.
     old.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut byte = [0u8; 1];
-    assert!(matches!(std::io::Read::read(&mut old, &mut byte), Ok(0) | Err(_)));
+    assert!(matches!(
+        std::io::Read::read(&mut old, &mut byte),
+        Ok(0) | Err(_)
+    ));
     let until = Instant::now() + Duration::from_secs(2);
     while !server.connected() {
         assert!(Instant::now() < until);
@@ -668,7 +677,10 @@ fn a_guest_closing_mid_call_fails_it_at_once_as_tools_disconnected() {
     drop(stream);
     let error = call.join().unwrap().unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
-    assert_eq!(error.to_string(), lightvm_tools::control::TOOLS_DISCONNECTED);
+    assert_eq!(
+        error.to_string(),
+        lightvm_tools::control::TOOLS_DISCONNECTED
+    );
     assert!(start.elapsed() < Duration::from_secs(2));
     let error = server.call(Command::ClipboardRead).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);

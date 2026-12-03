@@ -1103,7 +1103,11 @@ async fn guest_tools_calls_have_a_bounded_deadline() {
             },
         )
         .unwrap();
-    let run_id = engine.vm_status(&Caller::User, vm_id).unwrap().run_id.unwrap();
+    let run_id = engine
+        .vm_status(&Caller::User, vm_id)
+        .unwrap()
+        .run_id
+        .unwrap();
     let dir = temp_dir("tools-deadline");
     let mut cfg = config(&dir);
     cfg.tools_deadline = Duration::from_millis(300);
@@ -1134,7 +1138,10 @@ async fn guest_tools_calls_have_a_bounded_deadline() {
     .await
     .expect("no reply")
     .unwrap();
-    assert!(started.elapsed() < Duration::from_millis(1400), "waited for the guest");
+    assert!(
+        started.elapsed() < Duration::from_millis(1400),
+        "waited for the guest"
+    );
     match m {
         ServerMessage::Error {
             error: ReplyError::Operational(e),

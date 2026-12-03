@@ -2436,8 +2436,7 @@ fn file_transfer(call: &lightvm_proto::ToolCall) -> Option<&str> {
     use lightvm_proto::{ToolCall, ToolFileRequest as Q};
     match call {
         ToolCall::File {
-            request:
-                Q::Write { transfer, .. } | Q::Commit { transfer } | Q::Cancel { transfer },
+            request: Q::Write { transfer, .. } | Q::Commit { transfer } | Q::Cancel { transfer },
         } => Some(transfer),
         _ => None,
     }
@@ -2545,7 +2544,10 @@ where
             .into_iter()
             .map(|vm| {
                 let run = self.core.current_run(vm);
-                (vm, (run, run.and_then(|r| self.backend.tools_generation(vm, r))))
+                (
+                    vm,
+                    (run, run.and_then(|r| self.backend.tools_generation(vm, r))),
+                )
             })
             .collect();
         let live = |vm: VmId, t: &crate::tool_transfers::HostTransfer| {
@@ -2688,7 +2690,12 @@ where
 
     /// A guest file error: the guest cancels an upload on any failed chunk
     /// or commit, so the host forgets it too.
-    fn file_refused(&mut self, vm: VmId, call: &lightvm_proto::ToolCall, code: &str) -> PublicError {
+    fn file_refused(
+        &mut self,
+        vm: VmId,
+        call: &lightvm_proto::ToolCall,
+        code: &str,
+    ) -> PublicError {
         let op = file_op(call);
         let t = file_transfer(call).and_then(|id| self.tool_transfers.remove(vm, id));
         if op == "commit"
@@ -2905,10 +2912,8 @@ where
             {
                 // Old guests ignore `replace` and never report an existing
                 // target: check it here, before any guest slot is used.
-                target_existed = matches!(
-                    self.inbox_entry(vm, run, path.components())?,
-                    Some(Some(_))
-                );
+                target_existed =
+                    matches!(self.inbox_entry(vm, run, path.components())?, Some(Some(_)));
                 if target_existed && !*replace {
                     return Err(crate::tool_transfers::already_exists());
                 }
@@ -2918,10 +2923,14 @@ where
                 Ok(reply) => reply,
                 Err(e) => {
                     if let Some(id) = file_transfer(&call) {
-                        let gone = matches!(call, ToolCall::File { request: Q::Cancel { .. } })
-                            || e.details
-                                .as_ref()
-                                .is_some_and(|d| d.get("reason").is_some_and(|r| r == "tools_disconnected"));
+                        let gone = matches!(
+                            call,
+                            ToolCall::File {
+                                request: Q::Cancel { .. }
+                            }
+                        ) || e.details.as_ref().is_some_and(|d| {
+                            d.get("reason").is_some_and(|r| r == "tools_disconnected")
+                        });
                         if gone {
                             self.tool_transfers.remove(vm, id);
                         } else if let Some(t) = self.tool_transfers.get_mut(vm, id) {

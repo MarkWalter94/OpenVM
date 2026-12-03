@@ -2502,7 +2502,10 @@ mod tests {
         };
         assert_eq!(with_share_hint("build", &[]), "build");
         assert_eq!(
-            with_share_hint("build", &[hint("src", false), hint("out", true), hint("../x", true)]),
+            with_share_hint(
+                "build",
+                &[hint("src", false), hint("out", true), hint("../x", true)]
+            ),
             "build [shares requested: src, out (write)]"
         );
         let long = with_share_hint(&"p".repeat(512), &[hint("src", true)]);

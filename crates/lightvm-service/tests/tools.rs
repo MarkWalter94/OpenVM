@@ -168,7 +168,8 @@ mod uploads {
 
     impl Setup {
         fn call(&mut self, call: ToolCall) -> Result<ToolReply, PublicError> {
-            self.engine.tools_call(&Caller::User, self.vm, self.run, call)
+            self.engine
+                .tools_call(&Caller::User, self.vm, self.run, call)
         }
         fn file(&mut self, request: ToolFileRequest) -> Result<ToolReply, PublicError> {
             self.call(ToolCall::File { request })
@@ -208,7 +209,12 @@ mod uploads {
                 transfer: transfer.into(),
             })
         }
-        fn upload(&mut self, name: &str, data: &[u8], replace: bool) -> Result<ToolReply, PublicError> {
+        fn upload(
+            &mut self,
+            name: &str,
+            data: &[u8],
+            replace: bool,
+        ) -> Result<ToolReply, PublicError> {
             let t = self.begin(name, data, replace)?;
             self.write_all(&t, data)?;
             self.commit(&t)
@@ -238,7 +244,10 @@ mod uploads {
         assert_eq!(size, data.len() as u64);
         assert_eq!(sha256, hex(&sha2::Sha256::digest(&data)));
         assert!(verified);
-        assert_eq!(s.guest.lock().unwrap().inbox[&vec!["big.bin".to_string()]], data);
+        assert_eq!(
+            s.guest.lock().unwrap().inbox[&vec!["big.bin".to_string()]],
+            data
+        );
         // begin and commit: accepted + outcome each; four 64 KiB chunks: none.
         let tools: Vec<_> = s.audit.events()[before..]
             .iter()
@@ -341,7 +350,11 @@ mod uploads {
             })
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidArgument);
-        assert!(e.message.contains("chunk 65537 bytes above maximum 65536"), "{}", e.message);
+        assert!(
+            e.message.contains("chunk 65537 bytes above maximum 65536"),
+            "{}",
+            e.message
+        );
         let e = s
             .file(ToolFileRequest::Write {
                 transfer: t.clone(),
@@ -502,10 +515,11 @@ mod uploads {
         s.engine.sync_tools();
         assert!(s.guest.lock().unwrap().transfers.is_empty());
         assert!(s.guest.lock().unwrap().log.contains(&"cancel".to_string()));
-        assert!(s.audit.events().iter().any(|e| e
-            .tools
-            .as_ref()
-            .is_some_and(|t| t.reason.as_deref() == Some("expired"))));
+        assert!(s.audit.events().iter().any(|e| {
+            e.tools
+                .as_ref()
+                .is_some_and(|t| t.reason.as_deref() == Some("expired"))
+        }));
         s.engine
             .set_tools_transfer_idle(std::time::Duration::from_secs(120));
         let t = s.begin("gone.bin", b"data", false).unwrap();
