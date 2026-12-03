@@ -1285,6 +1285,9 @@ fn pending_call(body: &Request) -> Option<PendingCall> {
     let run_id = match call {
         AgentCall::Screenshot {
             expected_run_id, ..
+        }
+        | AgentCall::Observe {
+            expected_run_id, ..
         } => Some(*expected_run_id),
         AgentCall::Submit { request } => request.expected_run_id,
         _ => None,
@@ -1351,7 +1354,10 @@ fn note_reply(
                 rec.error = op.error;
             }
         }
-        Ok(ResponseBody::AgentScreenshot { screenshot, .. }) => {
+        Ok(
+            ResponseBody::AgentScreenshot { screenshot, .. }
+            | ResponseBody::AgentObservation { screenshot, .. },
+        ) => {
             rec.run_id = Some(screenshot.run_id);
             rec.screenshot = true;
         }

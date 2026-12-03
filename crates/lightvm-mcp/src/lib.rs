@@ -20,8 +20,10 @@
 //!   again by the supervisor and the core.
 
 pub mod help;
+pub mod input;
 pub mod ipc;
 pub mod keys;
+pub mod observe;
 pub mod pairing;
 pub mod schema;
 pub mod tools;
@@ -49,7 +51,8 @@ use lightvm_proto::ipc::{
 use lightvm_proto::{
     Capability, CapabilitySet, DisplayGeometry, ErrorCode, Grant, InputBatch, InputEvent,
     MouseButton, OperationId, OperationRecord, PointerButton, PointerMove, PublicError, RunId,
-    SessionId, Sha256Digest, UtcTimestamp, VmAction, VmId, VmRequest,
+    ScreenChange, ScreenRegion, Screenshot, SessionId, Sha256Digest, UtcTimestamp, VmAction, VmId,
+    VmRequest,
 };
 use lightvm_service::credential::Credential;
 
@@ -57,10 +60,11 @@ use crate::ipc::{CallError, Ipc};
 use crate::tools::{
     BaselinesOut, Button, DeclareOut, DeclareParams, EndOut, EndpointOut, GuestToolsOut,
     GuestToolsParams, HelpOut, HelpParams, InputOut, LogsOut, LogsParams, MouseClickParams,
-    MouseMoveParams, NoParams, OperationOut, OperationParams, Phase, PressParams, RenewalOut,
-    ReportOut, ReportParams, RestoreOut, RestoreParams, Scale, ScreenshotOut, ScreenshotParams,
-    SessionOut, SessionRequestParams, SessionStatusParams, SnapshotOut, SnapshotParams, ToolDef,
-    TypeOut, TypeParams, UiInvokeParams, UiTreeParams, VmListOut, VmOut, VmParams, VmStopParams,
+    MouseMoveParams, NoParams, ObservationOut, ObserveImage, ObservedImageOut, OperationOut,
+    OperationParams, Phase, PressParams, RenewalOut, ReportOut, ReportParams, RestoreOut,
+    RestoreParams, Scale, ScreenshotOut, ScreenshotParams, SessionOut, SessionRequestParams,
+    SessionStatusParams, SnapshotOut, SnapshotParams, ToolDef, TypeOut, TypeParams, UiInvokeParams,
+    UiTreeParams, VmListOut, VmOut, VmParams, VmStopParams,
 };
 
 /// Appends the named shares asked for to the purpose the user reads (a hint:
@@ -113,8 +117,9 @@ pub struct AdapterConfig {
     pub rate_burst: u32,
     /// Tool calls per second, sustained.
     pub rate_per_second: f64,
-    /// Pause between two typed characters.
-    pub type_delay: Duration,
+    /// Shortest time between the starts of two keyboard batches (see
+    /// [`input::MAX_BATCH_EVENTS`]).
+    pub input_batch_interval: Duration,
     /// Lease renewal interval (below the 10 s lease).
     pub renew_every: Duration,
     /// First pause before a new session of a standing grant is requested
@@ -130,7 +135,7 @@ impl Default for AdapterConfig {
             pairing_file: None,
             rate_burst: 20,
             rate_per_second: 10.0,
-            type_delay: Duration::from_millis(30),
+            input_batch_interval: input::DEFAULT_BATCH_INTERVAL,
             renew_every: Duration::from_secs(3),
             standing_backoff_min: Duration::from_secs(1),
             standing_backoff_max: Duration::from_secs(60),
@@ -419,6 +424,167 @@ fn elapsed_ms(start: tokio::time::Instant, now: tokio::time::Instant) -> u64 {
 
 const T_SHORT: Duration = Duration::from_secs(30);
 const T_LONG: Duration = Duration::from_secs(1800);
+
+// ----- feedback after input (item 18) -----------------------------------------
+
+/// Observation asked for by an input tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObservePlan {
+    window: Duration,
+    image: ObserveImage,
+}
+
+/// Checks `observe_ms` / `observe_image` (`None`: no observation).
+fn observe_plan(
+    ms: Option<u32>,
+    image: Option<ObserveImage>,
+) -> Result<Option<ObservePlan>, ToolError> {
+    let ms = ms.unwrap_or(0);
+    if ms > observe::MAX_OBSERVE_MS {
+        return Err(ToolError::invalid(format!(
+            "observe_ms must be 0..={}",
+            observe::MAX_OBSERVE_MS
+        )));
+    }
+    let image = image.unwrap_or_default();
+    if ms == 0 {
+        if image != ObserveImage::None {
+            return Err(ToolError::invalid(
+                "observe_image needs observe_ms > 0; nothing was sent",
+            ));
+        }
+        return Ok(None);
+    }
+    Ok(Some(ObservePlan {
+        window: Duration::from_millis(u64::from(ms)),
+        image,
+    }))
+}
+
+/// A screen observation made by the supervisor.
+#[derive(Debug, Clone)]
+struct Observation {
+    id: OperationId,
+    meta: Screenshot,
+    chunks: u32,
+    change: Option<ScreenChange>,
+}
+
+/// Result of an observation: the final change against the observation
+/// taken before the input (`before` geometry), with the settle outcome.
+fn observation_out(
+    before: DisplayGeometry,
+    last: &Observation,
+    settled: bool,
+    elapsed_ms: u64,
+    observations: u32,
+) -> ObservationOut {
+    let geometry_changed = before != last.meta.geometry;
+    let compared = !geometry_changed && last.change.is_some();
+    let c = last.change.as_ref().filter(|_| compared);
+    ObservationOut {
+        changed: c.is_none_or(|c| c.changed),
+        changed_tiles: c.map(|c| c.changed_tiles),
+        total_tiles: c.map(|c| c.total_tiles),
+        region: c.and_then(|c| c.region),
+        geometry_changed,
+        compared,
+        settled,
+        elapsed_ms,
+        observations,
+        display: last.meta.geometry,
+        operation_id: last.id,
+        image: None,
+        image_note: None,
+    }
+}
+
+/// Area of the display to return as the observation image and whether at
+/// half size (`None`: no image).
+fn image_area(mode: ObserveImage, o: &ObservationOut) -> Option<(ScreenRegion, bool)> {
+    let g = o.display;
+    let whole = ScreenRegion {
+        x: 0,
+        y: 0,
+        width: g.width,
+        height: g.height,
+    };
+    match mode {
+        ObserveImage::None => None,
+        // Without a comparison the changed area is unknown: the whole
+        // display at half size.
+        ObserveImage::Region if !o.compared => Some((whole, true)),
+        ObserveImage::Region => o
+            .region
+            .filter(|_| o.changed)
+            .map(|r| (observe::expand_region(r, observe::REGION_MARGIN, g), false)),
+        ObserveImage::Half => Some((whole, true)),
+        ObserveImage::Full => Some((whole, false)),
+    }
+}
+
+/// PNG of `area` of the capture `png` (display `g`), halved if `half` or
+/// if over `max` bytes at full size; `Err` explains why there is none.
+fn render_observed(
+    png: Vec<u8>,
+    area: ScreenRegion,
+    half: bool,
+    g: DisplayGeometry,
+    max: usize,
+) -> Result<(Vec<u8>, ObservedImageOut), String> {
+    let whole = (area.x, area.y, area.width, area.height) == (0, 0, g.width, g.height);
+    let (scale, w, h, out) = if whole && !half && png.len() <= max {
+        (Scale::Full, g.width, g.height, png)
+    } else {
+        let img = image::decode(&png).ok_or("capture not decodable")?;
+        let img = image::crop(&img, area).ok_or("capture smaller than the display")?;
+        let full = if half { None } else { image::encode(&img) };
+        match full {
+            Some(p) if p.len() <= max => (Scale::Full, img.width, img.height, p),
+            _ => {
+                let hv = image::halve(&img);
+                let p = image::encode(&hv).ok_or("capture not encodable")?;
+                (Scale::Half, hv.width, hv.height, p)
+            }
+        }
+    };
+    if out.len() > max {
+        return Err(format!(
+            "image of {} bytes over the {max}-byte limit even at half size",
+            out.len()
+        ));
+    }
+    let meta = ObservedImageOut {
+        region: area,
+        scale,
+        image_width: w,
+        image_height: h,
+        image_bytes: out.len() as u64,
+        image_sha256: sha256(&out),
+    };
+    Ok((out, meta))
+}
+
+/// Output of an input tool: JSON, with the observation image if any.
+fn input_output(meta: Value, png: Option<Vec<u8>>) -> Output {
+    match png {
+        Some(png) => Output::Image { png, meta },
+        None => Output::Json(meta),
+    }
+}
+
+/// Outcome of sending keyboard batches.
+#[derive(Debug)]
+struct Sent {
+    /// Whole units (characters, repetitions) of the batches delivered.
+    units: u32,
+    /// Batches delivered.
+    batches: u32,
+    /// Events delivered.
+    events: u32,
+    /// First error that stopped the sending.
+    result: Result<(), ToolError>,
+}
 
 impl Adapter {
     /// New adapter (no connection until `session_request`).
@@ -915,7 +1081,9 @@ impl Adapter {
                     if e.code == "resource_limit" && e.message.contains("rate") && tries < 50 =>
                 {
                     tries += 1;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let wait = input::rate_retry(&e.code, e.details.as_ref(), 0, Duration::ZERO)
+                        .unwrap_or(Duration::from_millis(100));
+                    tokio::time::sleep(wait).await;
                 }
                 r => return r,
             }
@@ -1543,6 +1711,241 @@ impl Adapter {
         }
     }
 
+    /// Sends keyboard batches, starts at least `input_batch_interval` apart;
+    /// a batch refused by the service's rate limit (not executed) is sent
+    /// again after the wait it names, within [`input::rate_retry`]'s
+    /// bounds. Any other error stops: only whole batches delivered count.
+    async fn send_batches(
+        &self,
+        ipc: &Ipc,
+        auth: &SessionAuth,
+        vm: VmId,
+        run: RunId,
+        g: DisplayGeometry,
+        batches: &[input::Batch],
+    ) -> Sent {
+        let interval = self.inner.cfg.input_batch_interval;
+        let mut sent = Sent {
+            units: 0,
+            batches: 0,
+            events: 0,
+            result: Ok(()),
+        };
+        let first = tokio::time::Instant::now();
+        let mut planned: Option<Duration> = None;
+        let mut waited = Duration::ZERO;
+        for b in batches {
+            let at = input::next_start(planned, first.elapsed(), interval);
+            planned = Some(at);
+            tokio::time::sleep_until(first + at).await;
+            let mut retries = 0;
+            loop {
+                if retries > 0 {
+                    // Resent after a rate-limit wait: later deadlines follow it.
+                    planned = Some(first.elapsed());
+                }
+                match self
+                    .send_input(ipc, auth, vm, run, g, b.events.clone())
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(e) => {
+                        match input::rate_retry(&e.code, e.details.as_ref(), retries, waited) {
+                            Some(w) => {
+                                retries += 1;
+                                waited += w;
+                                tokio::time::sleep(w).await;
+                            }
+                            None => {
+                                sent.result = Err(e);
+                                return sent;
+                            }
+                        }
+                    }
+                }
+            }
+            sent.units += b.units;
+            sent.batches += 1;
+            sent.events += u32::try_from(b.events.len()).unwrap_or(u32::MAX);
+        }
+        // The guest keyboard drains the last batch before any later input.
+        if let Some(at) = planned {
+            tokio::time::sleep_until(first + at + interval).await;
+        }
+        sent
+    }
+
+    /// One screen observation (`reference`: earlier observation of this
+    /// session to compare with). Updates the cached display geometry.
+    async fn observe(
+        &self,
+        ipc: &Ipc,
+        auth: &SessionAuth,
+        vm: VmId,
+        run: RunId,
+        reference: Option<OperationId>,
+    ) -> Result<Observation, ToolError> {
+        let id = OperationId::new_v7();
+        match self
+            .read(
+                ipc,
+                auth,
+                AgentCall::Observe {
+                    operation_id: id,
+                    vm_id: vm,
+                    expected_run_id: run,
+                    reference,
+                },
+            )
+            .await?
+        {
+            ResponseBody::AgentObservation {
+                screenshot,
+                chunks,
+                change,
+                ..
+            } => {
+                lock(&self.inner.geometry).insert(vm, (screenshot.run_id, screenshot.geometry));
+                Ok(Observation {
+                    id,
+                    meta: screenshot,
+                    chunks,
+                    change,
+                })
+            }
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Bytes of the session's last capture `op`, checked against its SHA-256.
+    async fn fetch_png(
+        &self,
+        ipc: &Ipc,
+        auth: &SessionAuth,
+        op: OperationId,
+        chunks: u32,
+        meta: &Screenshot,
+    ) -> Result<Vec<u8>, ToolError> {
+        let mut png = Vec::with_capacity(usize::try_from(meta.byte_len).unwrap_or(0));
+        for index in 0..chunks {
+            match self
+                .read(
+                    ipc,
+                    auth,
+                    AgentCall::ScreenshotChunk {
+                        operation_id: op,
+                        index,
+                    },
+                )
+                .await?
+            {
+                ResponseBody::ScreenshotChunk { data, .. } => {
+                    png.extend(base64_decode(&data).ok_or_else(unexpected)?);
+                }
+                _ => return Err(unexpected()),
+            }
+        }
+        if sha256(&png) != meta.sha256 {
+            return Err(ToolError::new(
+                ErrorCode::InfrastructureError.as_str(),
+                "screenshot bytes do not match their SHA-256",
+            ));
+        }
+        Ok(png)
+    }
+
+    /// Observation before an input (`None` without a plan). An error here
+    /// means no input is sent.
+    async fn observe_before(
+        &self,
+        ipc: &Ipc,
+        auth: &SessionAuth,
+        vm: VmId,
+        run: RunId,
+        plan: Option<ObservePlan>,
+    ) -> Result<Option<Observation>, ToolError> {
+        match plan {
+            None => Ok(None),
+            Some(_) => self.observe(ipc, auth, vm, run, None).await.map(Some),
+        }
+    }
+
+    /// Polls the screen after the input until it settles or the window
+    /// ends, then compares it with the observation `r0` taken before.
+    async fn observe_after(
+        &self,
+        ipc: &Ipc,
+        auth: &SessionAuth,
+        (vm, run): (VmId, RunId),
+        plan: ObservePlan,
+        r0: &Observation,
+        input_end: tokio::time::Instant,
+    ) -> Result<(ObservationOut, Option<Vec<u8>>), ToolError> {
+        let mut settler = observe::Settler::new(plan.window);
+        let mut step = settler.start();
+        let mut prev = r0.id;
+        let mut count = 1u32;
+        let (settled, elapsed) = loop {
+            match step {
+                observe::Step::PollAt(at) => {
+                    tokio::time::sleep_until(input_end + at).await;
+                    let o = self.observe(ipc, auth, vm, run, Some(prev)).await?;
+                    count += 1;
+                    prev = o.id;
+                    let now = tokio::time::Instant::now();
+                    step = settler.after_poll(now.duration_since(input_end), o.change.as_ref());
+                }
+                observe::Step::Done { settled } => {
+                    break (settled, elapsed_ms(input_end, tokio::time::Instant::now()));
+                }
+            }
+        };
+        let last = self.observe(ipc, auth, vm, run, Some(r0.id)).await?;
+        count += 1;
+        let mut out = observation_out(r0.meta.geometry, &last, settled, elapsed, count);
+        let mut png_out = None;
+        if let Some((area, half)) = image_area(plan.image, &out) {
+            let rendered = match self
+                .fetch_png(ipc, auth, last.id, last.chunks, &last.meta)
+                .await
+            {
+                Ok(png) => render_observed(png, area, half, last.meta.geometry, MAX_IMAGE_BYTES),
+                Err(e) => Err(format!("capture not fetched ({}: {})", e.code, e.message)),
+            };
+            match rendered {
+                Ok((png, meta)) => {
+                    out.image = Some(meta);
+                    png_out = Some(png);
+                }
+                Err(note) => out.image_note = Some(note),
+            }
+        }
+        Ok((out, png_out))
+    }
+
+    /// Observation after a delivered input: the observation, or why it
+    /// failed (the input stays delivered), and the image if any.
+    async fn observe_report(
+        &self,
+        ipc: &Ipc,
+        auth: &SessionAuth,
+        target: (VmId, RunId),
+        plan: Option<ObservePlan>,
+        r0: Option<&Observation>,
+        input_end: tokio::time::Instant,
+    ) -> (Option<ObservationOut>, Option<String>, Option<Vec<u8>>) {
+        let (Some(plan), Some(r0)) = (plan, r0) else {
+            return (None, None, None);
+        };
+        match self
+            .observe_after(ipc, auth, target, plan, r0, input_end)
+            .await
+        {
+            Ok((o, png)) => (Some(o), None, png),
+            Err(e) => (None, Some(format!("{}: {}", e.code, e.message)), None),
+        }
+    }
+
     fn pointer(x: u32, y: u32, g: DisplayGeometry) -> Result<InputEvent, ToolError> {
         PointerMove::from_pixels(x, y, g)
             .map(InputEvent::PointerMove)
@@ -1584,39 +1987,51 @@ impl Adapter {
 
     async fn mouse_move(&self, p: MouseMoveParams) -> Result<Output, ToolError> {
         let vm = vm_id(&p.vm_id)?;
+        let plan = observe_plan(p.observe_ms, p.observe_image)?;
         let (ipc, auth, run, g) = self.input_target(vm).await?;
+        let r0 = self.observe_before(&ipc, &auth, vm, run, plan).await?;
         self.move_pointer(&ipc, &auth, vm, run, g, (p.x, p.y))
             .await?;
-        Ok(Output::Json(
-            serde_json::to_value(InputOut {
-                vm_id: vm,
-                run_id: run,
-                operations: 1,
-                events: 1,
-            })
-            .unwrap_or_default(),
+        let end = tokio::time::Instant::now();
+        let (observation, observation_error, png) = self
+            .observe_report(&ipc, &auth, (vm, run), plan, r0.as_ref(), end)
+            .await;
+        let out = InputOut {
+            vm_id: vm,
+            run_id: run,
+            operations: 1,
+            events: 1,
+            observation,
+            observation_error,
+        };
+        Ok(input_output(
+            serde_json::to_value(out).unwrap_or_default(),
+            png,
         ))
     }
 
     async fn mouse_click(&self, p: MouseClickParams) -> Result<Output, ToolError> {
         let vm = vm_id(&p.vm_id)?;
+        let plan = observe_plan(p.observe_ms, p.observe_image)?;
+        let target = match (p.x, p.y) {
+            (Some(x), Some(y)) => Some((x, y)),
+            (None, None) => None,
+            _ => return Err(ToolError::invalid("give both x and y, or neither")),
+        };
         let (ipc, auth, run, mut g) = self.input_target(vm).await?;
         let button = match p.button.unwrap_or_default() {
             Button::Left => MouseButton::Left,
             Button::Middle => MouseButton::Middle,
             Button::Right => MouseButton::Right,
         };
+        let r0 = self.observe_before(&ipc, &auth, vm, run, plan).await?;
         let mut ops = 0;
         let mut events = 0;
-        match (p.x, p.y) {
-            (Some(x), Some(y)) => {
-                g = self.move_pointer(&ipc, &auth, vm, run, g, (x, y)).await?;
-                ops += 1;
-                events += 1;
-                tokio::time::sleep(Duration::from_millis(60)).await;
-            }
-            (None, None) => {}
-            _ => return Err(ToolError::invalid("give both x and y, or neither")),
+        if let Some(xy) = target {
+            g = self.move_pointer(&ipc, &auth, vm, run, g, xy).await?;
+            ops += 1;
+            events += 1;
+            tokio::time::sleep(Duration::from_millis(60)).await;
         }
         let clicks = if p.double.unwrap_or(false) { 2 } else { 1 };
         for i in 0..clicks {
@@ -1631,14 +2046,21 @@ impl Adapter {
                 tokio::time::sleep(Duration::from_millis(60)).await;
             }
         }
-        Ok(Output::Json(
-            serde_json::to_value(InputOut {
-                vm_id: vm,
-                run_id: run,
-                operations: ops,
-                events,
-            })
-            .unwrap_or_default(),
+        let end = tokio::time::Instant::now();
+        let (observation, observation_error, png) = self
+            .observe_report(&ipc, &auth, (vm, run), plan, r0.as_ref(), end)
+            .await;
+        let out = InputOut {
+            vm_id: vm,
+            run_id: run,
+            operations: ops,
+            events,
+            observation,
+            observation_error,
+        };
+        Ok(input_output(
+            serde_json::to_value(out).unwrap_or_default(),
+            png,
         ))
     }
 
@@ -1662,43 +2084,52 @@ impl Adapter {
                 "the character at position {pos} cannot be typed with the US layout (printable ASCII, \\n and \\t only); nothing was typed"
             )));
         }
+        let plan = observe_plan(p.observe_ms, p.observe_image)?;
+        let batches = input::text_batches(&p.text).ok_or_else(unexpected)?;
         let digest = sha256(p.text.as_bytes());
         let (ipc, auth, run, g) = self.input_target(vm).await?;
-        let mut typed = 0u32;
-        for c in p.text.chars() {
-            let ev = keys::char_events(c).ok_or_else(unexpected)?;
-            if let Err(e) = self.send_input(&ipc, &auth, vm, run, g, ev).await {
-                self.note(
-                    "vm_keyboard_type",
-                    false,
-                    Some(&e.code),
-                    json!({ "chars": chars, "typed": typed, "sha256": digest.to_hex(), "layout": layout }),
-                )
-                .await;
-                return Err(ToolError {
-                    message: format!("{} (after {typed} of {chars} characters)", e.message),
-                    ..e
-                });
-            }
-            typed += 1;
-            tokio::time::sleep(self.inner.cfg.type_delay).await;
+        let r0 = self.observe_before(&ipc, &auth, vm, run, plan).await?;
+        let start = tokio::time::Instant::now();
+        let sent = self.send_batches(&ipc, &auth, vm, run, g, &batches).await;
+        let end = tokio::time::Instant::now();
+        let typed = sent.units;
+        if let Err(e) = sent.result {
+            self.note(
+                "vm_keyboard_type",
+                false,
+                Some(&e.code),
+                json!({ "chars": chars, "typed": typed, "batches": sent.batches, "sha256": digest.to_hex(), "layout": layout }),
+            )
+            .await;
+            return Err(ToolError {
+                message: format!("{} (after {typed} of {chars} characters)", e.message),
+                ..e
+            });
         }
         self.note(
             "vm_keyboard_type",
             true,
             None,
-            json!({ "chars": chars, "sha256": digest.to_hex(), "layout": layout }),
+            json!({ "chars": chars, "batches": sent.batches, "sha256": digest.to_hex(), "layout": layout }),
         )
         .await;
-        Ok(Output::Json(
-            serde_json::to_value(TypeOut {
-                vm_id: vm,
-                run_id: run,
-                chars: typed,
-                layout,
-                text_sha256: digest,
-            })
-            .unwrap_or_default(),
+        let (observation, observation_error, png) = self
+            .observe_report(&ipc, &auth, (vm, run), plan, r0.as_ref(), end)
+            .await;
+        let out = TypeOut {
+            vm_id: vm,
+            run_id: run,
+            chars: typed,
+            layout,
+            text_sha256: digest,
+            batches: sent.batches,
+            elapsed_ms: elapsed_ms(start, end),
+            observation,
+            observation_error,
+        };
+        Ok(input_output(
+            serde_json::to_value(out).unwrap_or_default(),
+            png,
         ))
     }
 
@@ -1709,12 +2140,24 @@ impl Adapter {
         if !(1..=20).contains(&repeat) {
             return Err(ToolError::invalid("repeat must be 1..=20"));
         }
+        let plan = observe_plan(p.observe_ms, p.observe_image)?;
         let (ipc, auth, run, g) = self.input_target(vm).await?;
         let ev = keys::chord_events(&chord);
-        let n = u32::try_from(ev.len()).unwrap_or(u32::MAX);
-        for _ in 0..repeat {
-            self.send_input(&ipc, &auth, vm, run, g, ev.clone()).await?;
-            tokio::time::sleep(Duration::from_millis(60)).await;
+        let batches = input::repeat_batches(&ev, repeat);
+        let r0 = self.observe_before(&ipc, &auth, vm, run, plan).await?;
+        let sent = self.send_batches(&ipc, &auth, vm, run, g, &batches).await;
+        let end = tokio::time::Instant::now();
+        if let Err(e) = sent.result {
+            if repeat == 1 {
+                return Err(e);
+            }
+            return Err(ToolError {
+                message: format!(
+                    "{} (after {} of {repeat} repetitions)",
+                    e.message, sent.units
+                ),
+                ..e
+            });
         }
         // Names of keys only for chords and special keys: single letters
         // or digits are counted, not named (no typed text in the report).
@@ -1725,14 +2168,20 @@ impl Adapter {
             json!({ "keys": chord.len(), "repeat": repeat })
         };
         self.note("vm_keyboard_press", true, None, detail).await;
-        Ok(Output::Json(
-            serde_json::to_value(InputOut {
-                vm_id: vm,
-                run_id: run,
-                operations: repeat,
-                events: n * repeat,
-            })
-            .unwrap_or_default(),
+        let (observation, observation_error, png) = self
+            .observe_report(&ipc, &auth, (vm, run), plan, r0.as_ref(), end)
+            .await;
+        let out = InputOut {
+            vm_id: vm,
+            run_id: run,
+            operations: sent.batches,
+            events: sent.events,
+            observation,
+            observation_error,
+        };
+        Ok(input_output(
+            serde_json::to_value(out).unwrap_or_default(),
+            png,
         ))
     }
 
@@ -1746,6 +2195,13 @@ impl Adapter {
             .ok_or_else(|| {
                 ToolError::new(ErrorCode::StateConflict.as_str(), "the VM is not running")
             })?;
+        let region = p.region.map(ScreenRegion::from);
+        // Checked before the capture when the display size is known (no
+        // screenshot of the quota spent on a wrong region), and again on
+        // the capture's own size.
+        if let (Some(r), Some(g)) = (region, v.geometry) {
+            observe::check_region(r, g).map_err(ToolError::invalid)?;
+        }
         let op = OperationId::new_v7();
         let (meta, chunks) = match self
             .read(
@@ -1764,36 +2220,15 @@ impl Adapter {
             } => (screenshot, chunks),
             _ => return Err(unexpected()),
         };
-        let mut png = Vec::with_capacity(usize::try_from(meta.byte_len).unwrap_or(0));
-        for index in 0..chunks {
-            match self
-                .read(
-                    &ipc,
-                    &auth,
-                    AgentCall::ScreenshotChunk {
-                        operation_id: op,
-                        index,
-                    },
-                )
-                .await?
-            {
-                ResponseBody::ScreenshotChunk { data, .. } => {
-                    png.extend(base64_decode(&data).ok_or_else(unexpected)?);
-                }
-                _ => return Err(unexpected()),
-            }
-        }
-        if sha256(&png) != meta.sha256 {
-            return Err(ToolError::new(
-                ErrorCode::InfrastructureError.as_str(),
-                "screenshot bytes do not match their SHA-256",
-            ));
-        }
+        let png = self.fetch_png(&ipc, &auth, op, chunks, &meta).await?;
         lock(&self.inner.geometry).insert(vm, (meta.run_id, meta.geometry));
+        if let Some(r) = region {
+            observe::check_region(r, meta.geometry).map_err(ToolError::invalid)?;
+        }
         let scale = p.scale.unwrap_or_default();
-        let (w, h, image) = match scale {
-            Scale::Full => (meta.geometry.width, meta.geometry.height, png),
-            Scale::Half => image::half(&png).ok_or_else(|| {
+        let (w, h, image) = match (region, scale) {
+            (None, Scale::Full) => (meta.geometry.width, meta.geometry.height, png),
+            (r, s) => image::render(&png, r, s == Scale::Half).ok_or_else(|| {
                 ToolError::new(
                     ErrorCode::InfrastructureError.as_str(),
                     "screenshot not decodable",
@@ -1804,7 +2239,7 @@ impl Adapter {
             return Err(ToolError::new(
                 ErrorCode::ResourceLimit.as_str(),
                 format!(
-                    "image of {} bytes over the {MAX_IMAGE_BYTES}-byte limit: use scale=half",
+                    "image of {} bytes over the {MAX_IMAGE_BYTES}-byte limit: use scale=half or a smaller region",
                     image.len()
                 ),
             ));
@@ -1821,6 +2256,7 @@ impl Adapter {
             image_bytes: image.len() as u64,
             image_sha256: sha256(&image),
             source_sha256: meta.sha256,
+            region,
         };
         Ok(Output::Image {
             png: image,
@@ -2492,6 +2928,191 @@ mod tests {
         for forbidden in ["vm_create", "vm_delete", "qmp_execute", "media_mount"] {
             assert!(!names.contains(&forbidden));
         }
+    }
+
+    fn obs(geometry: DisplayGeometry, change: Option<ScreenChange>) -> Observation {
+        Observation {
+            id: OperationId::new_v7(),
+            meta: Screenshot {
+                vm_id: VmId::new_v7(),
+                run_id: RunId::new_v7(),
+                geometry,
+                format: lightvm_proto::ImageFormat::Png,
+                sha256: sha256(b""),
+                byte_len: 0,
+                captured_at: UtcTimestamp::now(),
+            },
+            chunks: 0,
+            change,
+        }
+    }
+
+    fn change(tiles: u32, region: Option<ScreenRegion>) -> ScreenChange {
+        ScreenChange {
+            reference: OperationId::new_v7(),
+            changed: tiles > 0,
+            region,
+            changed_tiles: tiles,
+            total_tiles: 80 * 50,
+        }
+    }
+
+    fn rect(x: u32, y: u32, width: u32, height: u32) -> ScreenRegion {
+        ScreenRegion {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn observe_parameters_are_checked_before_anything_is_sent() {
+        assert_eq!(observe_plan(None, None).unwrap(), None);
+        assert_eq!(observe_plan(Some(0), None).unwrap(), None);
+        let p = observe_plan(Some(2000), Some(ObserveImage::Region))
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.window, Duration::from_millis(2000));
+        assert_eq!(p.image, ObserveImage::Region);
+        assert!(observe_plan(Some(10_000), None).unwrap().is_some());
+        let e = observe_plan(Some(10_001), None).unwrap_err();
+        assert_eq!(e.code, "invalid_argument");
+        let e = observe_plan(None, Some(ObserveImage::Full)).unwrap_err();
+        assert!(e.message.contains("observe_ms"), "{}", e.message);
+        // The JSON names of the image modes.
+        for (s, m) in [
+            ("none", ObserveImage::None),
+            ("region", ObserveImage::Region),
+            ("half", ObserveImage::Half),
+            ("full", ObserveImage::Full),
+        ] {
+            assert_eq!(serde_json::from_value::<ObserveImage>(json!(s)).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn observation_reports_the_change_since_before_the_input() {
+        let g = DisplayGeometry::new(1280, 800).unwrap();
+        let last = obs(g, Some(change(6, Some(rect(32, 48, 48, 32)))));
+        let o = observation_out(g, &last, true, 250, 4);
+        assert!(o.changed && o.compared && o.settled && !o.geometry_changed);
+        assert_eq!(o.changed_tiles, Some(6));
+        assert_eq!(o.region, Some(rect(32, 48, 48, 32)));
+        assert_eq!((o.elapsed_ms, o.observations), (250, 4));
+        assert_eq!(o.operation_id, last.id);
+        // Nothing changed.
+        let o = observation_out(g, &obs(g, Some(change(0, None))), true, 250, 3);
+        assert!(!o.changed && o.compared);
+        assert_eq!(o.changed_tiles, Some(0));
+        // Display size changed: no comparison, reported as changed.
+        let g2 = DisplayGeometry::new(1024, 768).unwrap();
+        let o = observation_out(g, &obs(g2, None), false, 2000, 8);
+        assert!(o.changed && o.geometry_changed && !o.compared);
+        assert_eq!((o.changed_tiles, o.region), (None, None));
+        assert_eq!(o.display, g2);
+        let v = serde_json::to_value(&o).unwrap();
+        assert_eq!(v["geometry_changed"], true);
+        // Same size but the reference unknown to the supervisor.
+        let o = observation_out(g, &obs(g, None), true, 300, 3);
+        assert!(o.changed && !o.compared && !o.geometry_changed);
+        let v = serde_json::to_value(&o).unwrap();
+        assert!(v.get("geometry_changed").is_none(), "{v}");
+        // The result validates against the declared output schemas.
+        let a = Adapter::new(AdapterConfig::default());
+        let def = a
+            .tool_defs()
+            .iter()
+            .find(|d| d.tool.name == "vm_mouse_click")
+            .unwrap();
+        let out = InputOut {
+            vm_id: VmId::new_v7(),
+            run_id: RunId::new_v7(),
+            operations: 2,
+            events: 2,
+            observation: Some(o),
+            observation_error: None,
+        };
+        let v = serde_json::to_value(out).unwrap();
+        schema::validate(&v, &def.output, &def.output).unwrap();
+    }
+
+    #[test]
+    fn observation_image_area_and_size_rules() {
+        let g = DisplayGeometry::new(64, 48).unwrap();
+        let png = image::tests::gradient(64, 48);
+        let o = observation_out(
+            g,
+            &obs(g, Some(change(1, Some(rect(16, 16, 16, 16))))),
+            true,
+            1,
+            3,
+        );
+        // Region: the changed tiles plus one tile, clipped.
+        let (area, half) = image_area(ObserveImage::Region, &o).unwrap();
+        assert_eq!((area, half), (rect(0, 0, 48, 48), false));
+        let (bytes, meta) = render_observed(png.clone(), area, half, g, MAX_IMAGE_BYTES).unwrap();
+        assert_eq!(
+            (meta.image_width, meta.image_height, meta.scale),
+            (48, 48, Scale::Full)
+        );
+        let d = image::decode(&bytes).unwrap();
+        // Pixel (5, 7) of the crop is display pixel (5, 7) (crop at 0,0).
+        let i = (7 * 48 + 5) * 3;
+        assert_eq!(&d.px[i..i + 3], &[5, 7, 5 ^ 7]);
+        // Nothing changed: no image for region; half and full still give one.
+        let quiet = observation_out(g, &obs(g, Some(change(0, None))), true, 1, 3);
+        assert_eq!(image_area(ObserveImage::Region, &quiet), None);
+        assert_eq!(image_area(ObserveImage::None, &o), None);
+        assert_eq!(
+            image_area(ObserveImage::Half, &quiet),
+            Some((rect(0, 0, 64, 48), true))
+        );
+        // Full within the limit: the capture itself, unchanged.
+        let (bytes, meta) =
+            render_observed(png.clone(), rect(0, 0, 64, 48), false, g, MAX_IMAGE_BYTES).unwrap();
+        assert_eq!(bytes, png);
+        assert_eq!(meta.scale, Scale::Full);
+        // Over the limit at full size: half size.
+        let half_png = image::render(&png, None, true).unwrap().2;
+        let (_, meta) =
+            render_observed(png.clone(), rect(0, 0, 64, 48), false, g, half_png.len()).unwrap();
+        assert_eq!(
+            (meta.scale, meta.image_width, meta.image_height),
+            (Scale::Half, 32, 24)
+        );
+        // Over the limit even at half size: no image, with the reason.
+        let e = render_observed(png.clone(), rect(0, 0, 64, 48), false, g, 10).unwrap_err();
+        assert!(e.contains("limit"), "{e}");
+        // No comparison: the whole display at half size.
+        let unknown = observation_out(g, &obs(g, None), false, 1, 3);
+        assert_eq!(
+            image_area(ObserveImage::Region, &unknown),
+            Some((rect(0, 0, 64, 48), true))
+        );
+        assert!(render_observed(b"not a png".to_vec(), rect(0, 0, 8, 8), false, g, 1000).is_err());
+    }
+
+    #[test]
+    fn screenshot_region_parameter() {
+        let p: ScreenshotParams = serde_json::from_value(json!({
+            "vm_id": "x",
+            "region": {"x": 10, "y": 20, "width": 30, "height": 40}
+        }))
+        .unwrap();
+        let r = ScreenRegion::from(p.region.unwrap());
+        assert_eq!(r, rect(10, 20, 30, 40));
+        let g = DisplayGeometry::new(1280, 800).unwrap();
+        assert!(observe::check_region(r, g).is_ok());
+        assert!(observe::check_region(rect(1270, 0, 11, 1), g).is_err());
+        // Unknown fields are refused.
+        assert!(
+            serde_json::from_value::<ScreenshotParams>(json!({
+                "vm_id": "x",
+                "region": {"x": 0, "y": 0, "width": 1, "height": 1, "z": 1}
+            }))
+            .is_err()
+        );
     }
 
     #[test]

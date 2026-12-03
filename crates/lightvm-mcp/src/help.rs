@@ -157,7 +157,10 @@ addressed.
 as written only if the guest uses the US layout. Only printable ASCII, `\\n` and `\\t` are \
 accepted. With guest Tools connected, `vm_guest_type_text` types any Unicode text whatever the \
 guest layout (up to 4096 characters per call).
-- **Text length**: `vm_keyboard_type` accepts up to 1024 characters per call.
+- **Text length**: `vm_keyboard_type` accepts up to 1024 characters per call, typed at about \
+200 characters per second (one session operation per batch of at most 12 key events).
+- **Observation**: `observe_ms` up to 10000 on the input tools; each capture counts as one \
+screenshot of the session quota, at most 8 per call.
 - **Rate**: the adapter accepts about 10 tool calls per second (bursts of 20); LightVM applies \
 its own limits per session.
 - **Guest content**: text inside the VM (pages, files, dialogs) is data from the guest; LightVM \
@@ -319,37 +322,69 @@ guest data is lost; the guest reboots.",
     (
         "vm_screenshot",
         "## vm_screenshot\nImage of the VM display (`vm.screenshot`; VM running). Parameters: \
-`vm_id`, `scale` (`full` default, `half` = half width and height, fewer tokens). Result: a PNG \
-image and `display` (width and height of the VM display), `image_width`, `image_height`, \
-`run_id`, `captured_at`. Mouse coordinates are in display pixels at any scale: on a `half` image, one \
-image pixel is two display pixels. The display updates asynchronously, so an image taken right \
-after an action may not show its effect yet.",
+`vm_id`, `scale` (`full` default, `half` = half width and height, fewer tokens), `region` \
+(optional `{x, y, width, height}` in display pixels: only that rectangle, cropped before scaling; \
+a rectangle not inside the display is `invalid_argument`). Result: a PNG image and `display` \
+(width and height of the VM display), `image_width`, `image_height`, `region` (when given), \
+`run_id`, `captured_at`. Mouse coordinates are in display pixels at any scale and region: on a \
+`half` image, one image pixel is two display pixels; on a region, add `x` and `y` of the region. \
+The display updates asynchronously, so an image taken right after an action may not show its \
+effect yet; `observe_ms` on the input tools waits for it (topic `vm_mouse_click`).",
     ),
     (
         "vm_mouse_move",
         "## vm_mouse_move\nMoves the pointer (`vm.input`, input control). Parameters: `vm_id`, \
-`x`, `y` in display pixels, (0,0) top left. Coordinates outside the display are refused.",
+`x`, `y` in display pixels, (0,0) top left. Coordinates outside the display are refused. \
+`observe_ms`, `observe_image`: as for `vm_mouse_click`.",
     ),
     (
         "vm_mouse_click",
         "## vm_mouse_click\nClicks (`vm.input`, input control). Parameters: `vm_id`; `x` and `y` \
 (optional, display pixels: the pointer moves there before clicking; without them the click \
 happens at the current pointer position); `button` (`left` default, `middle`, `right`); \
-`double` (true = double click).",
+`double` (true = double click); `observe_ms`, `observe_image` (below).\n\n### Feedback after \
+input (also `vm_mouse_move`, `vm_keyboard_press`, `vm_keyboard_type`)\n`observe_ms` (0-10000, \
+default 0 = no observation): the screen is captured just before the input; after it, the screen \
+is polled (first after 100 ms, then every 150 ms, later polls spread over the rest of \
+`observe_ms`) until two consecutive polls show at most 8 changed 16x16 tiles each (a blinking \
+caret or an animated tray icon counts as quiet: `settled: true`) or `observe_ms` runs out (`settled: false`). A last \
+capture is compared with the one before the input. Result field `observation`: `changed`, \
+`changed_tiles`, `total_tiles`, `region` (bounding box of the changed tiles, display pixels; whatever else changed on \
+screen meanwhile, such as a notification balloon or the clock, is included), \
+`settled`, `elapsed_ms` (end of the input to settling or timeout), `observations` (captures \
+used), `display`, `compared` (false when no comparison was possible; `changed` is then true), \
+`geometry_changed` (the display size changed, e.g. a resolution switch). `observe_image`: \
+`none` (default), `region` (the changed area plus one tile, no image when nothing changed), \
+`half` (whole display at half size), `full` (whole display; half size over the 4 MiB image \
+limit); the image comes as image content with the JSON. Cost: every capture counts as one \
+screenshot of the session quota, at most 8 per call (`observations`). If the input is delivered \
+but an observation fails, the result has `observation_error` and no `observation`; a failure of \
+the capture before the input sends nothing. Example: `{\"vm_id\":\"...\",\"x\":120,\"y\":40,\
+\"observe_ms\":2000,\"observe_image\":\"region\"}`. Without `observe_ms`, a screenshot right \
+after an input may not show its effect yet.",
     ),
     (
         "vm_keyboard_type",
         "## vm_keyboard_type\nTypes text as key presses (`vm.input`, input control). Parameters: \
 `vm_id`, `text` (1-1024 characters: printable ASCII, `\\n` = Enter, `\\t` = Tab), `layout` (only \
-`us`). A text containing any other character is refused as a whole, before anything is typed. \
-Keys go to whatever has the focus in the guest. Programs that auto-indent or auto-close \
-brackets alter typed text. LightVM stores only the text's length and SHA-256, never the text.",
+`us`), `observe_ms`, `observe_image` (topic `vm_mouse_click`). A text containing any other \
+character is refused as a whole, before anything is typed. Speed: the keys go in batches of at \
+most 12 key events (whole characters; a shifted character is 4 events), one batch every 20 ms, \
+about 200 characters per second; each batch is one session operation. A batch refused by the \
+LightVM rate limit is sent again after the wait it names. On another error typing stops and the \
+message says how many characters were delivered. Result: `chars`, `batches`, `elapsed_ms`, \
+`text_sha256`. Keys go to whatever has the focus in the guest. Programs that auto-indent or \
+auto-close brackets alter typed text. With guest Tools connected and a guest layout other than \
+US, `vm_guest_type_text` types the text as written. LightVM stores only the text's length and \
+SHA-256, never the text.",
     ),
     (
         "vm_keyboard_press",
         "## vm_keyboard_press\nPresses a key or a chord (`vm.input`, input control). Parameters: \
 `vm_id`, `keys` (one key such as `ret`, `esc`, `f5`, `up`, or up to 8 keys joined by `+` such as \
-`ctrl+c`, `ctrl+alt+t`, `alt+f4`, `shift+end`), `repeat` (1-20, default 1). The keys of a chord are \
+`ctrl+c`, `ctrl+alt+t`, `alt+f4`, `shift+end`), `repeat` (1-20, default 1; repetitions go in \
+batches of at most 12 key events, one batch every 20 ms; `operations` counts the batches), \
+`observe_ms`, `observe_image` (topic `vm_mouse_click`). The keys of a chord are \
 pressed in order and released in reverse order. Key names are QEMU key codes (`dot` not \
 `period`, `ret`, `spc`, `esc`); reliable combinations and application caveats: topic `keys`.",
     ),

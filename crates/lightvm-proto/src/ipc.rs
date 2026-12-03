@@ -39,9 +39,9 @@ use crate::report::{
 use crate::{
     Admission, BaselineId, CapabilitySet, DisplayGeometry, Grant, HostCapacity, Label, Lease,
     MediaKind, MediaRecord, OperationId, OperationRecord, PROTOCOL_VERSION, Quotas, ReplyError,
-    RevocationReport, RunId, Screenshot, SessionId, SessionState, SessionToken, Sha256Digest,
-    SnapshotId, TerminationCause, TestOutcome, UtcTimestamp, VmConfig, VmId, VmName, VmRecord,
-    VmRequest, VmState,
+    RevocationReport, RunId, ScreenChange, Screenshot, SessionId, SessionState, SessionToken,
+    Sha256Digest, SnapshotId, TerminationCause, TestOutcome, UtcTimestamp, VmConfig, VmId, VmName,
+    VmRecord, VmRequest, VmState,
 };
 
 /// IPC protocol versions supported by the service, in order of preference.
@@ -703,6 +703,24 @@ pub enum AgentCall {
         /// Current run of the VM.
         expected_run_id: RunId,
     },
+    /// Screen observation (`vm.screenshot`, item 18): the supervisor captures
+    /// the display like [`AgentCall::Screenshot`] (same operation kind, audit
+    /// and quota) and keeps a tile fingerprint of it; with `reference`, the
+    /// reply says whether and where the display changed since that earlier
+    /// observation of the same session. The capture becomes the session's
+    /// last screenshot, so its bytes can be fetched with
+    /// [`AgentCall::ScreenshotChunk`] without a new capture.
+    Observe {
+        /// Idempotency key (also the id of this observation).
+        operation_id: OperationId,
+        /// VM.
+        vm_id: VmId,
+        /// Current run of the VM.
+        expected_run_id: RunId,
+        /// Earlier observation of this session to compare with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference: Option<OperationId>,
+    },
     /// Chunk `index` of the last screenshot of the session.
     ScreenshotChunk {
         /// Screenshot operation.
@@ -800,6 +818,7 @@ impl AgentCall {
             Self::VmStatus { .. } => "vm_status",
             Self::Submit { .. } => "submit",
             Self::Screenshot { .. } => "screenshot",
+            Self::Observe { .. } => "observe",
             Self::ScreenshotChunk { .. } => "screenshot_chunk",
             Self::Operation { .. } => "operation",
             Self::RenewLease => "renew_lease",
@@ -833,6 +852,7 @@ impl AgentCall {
             Self::GuestTools { vm_id, .. }
             | Self::VmStatus { vm_id }
             | Self::Screenshot { vm_id, .. }
+            | Self::Observe { vm_id, .. }
             | Self::ListBaselines { vm_id }
             | Self::Snapshot { vm_id, .. }
             | Self::Restore { vm_id, .. }
@@ -848,6 +868,7 @@ impl AgentCall {
         match self {
             Self::Submit { request } => Some(request.operation_id),
             Self::Screenshot { operation_id, .. }
+            | Self::Observe { operation_id, .. }
             | Self::Operation { operation_id }
             | Self::Snapshot { operation_id, .. }
             | Self::Restore { operation_id, .. } => Some(*operation_id),
@@ -1751,6 +1772,22 @@ pub enum ResponseBody {
         /// Number of chunks to fetch.
         chunks: u32,
     },
+    /// Response to the agent call `observe`.
+    AgentObservation {
+        /// Operation record.
+        operation: OperationRecord,
+        /// Metadata of the capture (fetch its bytes with `screenshot_chunk`).
+        screenshot: Screenshot,
+        /// Raw bytes per chunk.
+        chunk_bytes: u32,
+        /// Number of chunks of the capture.
+        chunks: u32,
+        /// Comparison with the reference; absent without a reference, or
+        /// when the reference is unknown to the session (forgotten, never
+        /// taken, another run) or had another geometry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change: Option<ScreenChange>,
+    },
     /// Response to the agent call `screenshot_chunk`.
     ScreenshotChunk {
         /// Screenshot operation.
@@ -1982,6 +2019,20 @@ impl std::fmt::Debug for ResponseBody {
                 chunk_bytes,
                 chunks,
             } => fields!(AgentScreenshot, operation, screenshot, chunk_bytes, chunks),
+            Self::AgentObservation {
+                operation,
+                screenshot,
+                chunk_bytes,
+                chunks,
+                change,
+            } => fields!(
+                AgentObservation,
+                operation,
+                screenshot,
+                chunk_bytes,
+                chunks,
+                change
+            ),
             Self::ScreenshotChunk {
                 operation_id,
                 index,

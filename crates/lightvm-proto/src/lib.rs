@@ -63,12 +63,12 @@ pub use model::{
     BaselineOrigin, BaselineRecord, DetectedGuest, DiskController, DisplayAdapter, DisplayGeometry,
     FIRST_ENDPOINT_IP, FileIdentity, Firmware, GuestArch, GuestOs, HostCapacity, ImageFormat,
     ImportSource, ImportedHardware, LAST_ENDPOINT_IP, MAX_CORES_PER_SOCKET, MAX_DATA_MEDIA_BYTES,
-    MAX_ENDPOINT_ALIASES, MAX_ENDPOINT_NAME_CHARS, MAX_INSTALL_MEDIA_BYTES, MAX_MEMORY_MARGIN_MIB,
-    MAX_NETWORK_ENDPOINTS, MAX_STORAGE_BUDGET_GIB, MIN_CPU_MAX_PERCENT, MIN_MEMORY_MARGIN_MIB,
-    MediaEntry, MediaKind, MediaLocation, MediaRecord, NetworkEndpoint, NetworkProfile,
-    OperationKind, OperationRecord, OperationStatus, ResourceLimits, ResourceTemplate,
-    RunEndReason, RunRecord, Screenshot, VmConfig, VmLimits, VmRecord, next_endpoint_ip,
-    validate_network,
+    MAX_ENDPOINT_ALIASES, MAX_ENDPOINT_NAME_CHARS, MAX_INSTALL_MEDIA_BYTES, MAX_KEPT_OBSERVATIONS,
+    MAX_MEMORY_MARGIN_MIB, MAX_NETWORK_ENDPOINTS, MAX_STORAGE_BUDGET_GIB, MIN_CPU_MAX_PERCENT,
+    MIN_MEMORY_MARGIN_MIB, MediaEntry, MediaKind, MediaLocation, MediaRecord, NetworkEndpoint,
+    NetworkProfile, OperationKind, OperationRecord, OperationStatus, ResourceLimits,
+    ResourceTemplate, RunEndReason, RunRecord, SCREEN_TILE_PX, ScreenChange, ScreenRegion,
+    Screenshot, VmConfig, VmLimits, VmRecord, next_endpoint_ip, validate_network,
 };
 pub use request::{Actor, Admission, Caller, VmAction, VmRequest};
 pub use session::{

@@ -1323,3 +1323,42 @@ pub struct Screenshot {
     /// Capture instant.
     pub captured_at: UtcTimestamp,
 }
+
+/// Side in pixels of the square tiles compared by a screen observation.
+pub const SCREEN_TILE_PX: u32 = 16;
+
+/// Observations of a session the supervisor keeps for comparisons (the
+/// oldest is forgotten first).
+pub const MAX_KEPT_OBSERVATIONS: usize = 8;
+
+/// Rectangle of the guest display in pixels (origin top left).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct ScreenRegion {
+    /// Left edge.
+    pub x: u32,
+    /// Top edge.
+    pub y: u32,
+    /// Width (at least 1).
+    pub width: u32,
+    /// Height (at least 1).
+    pub height: u32,
+}
+
+/// Result of comparing a screen observation with an earlier one of the same
+/// session (item 18). The comparison is made by the supervisor on tiles of
+/// [`SCREEN_TILE_PX`] pixels: `region` is the bounding box of the tiles that
+/// differ, aligned to tiles and clipped to the display.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScreenChange {
+    /// The observation compared with.
+    pub reference: OperationId,
+    /// `true` when at least one tile differs.
+    pub changed: bool,
+    /// Bounding box of the differing tiles; absent when nothing changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<ScreenRegion>,
+    /// Number of differing tiles.
+    pub changed_tiles: u32,
+    /// Number of tiles of the display.
+    pub total_tiles: u32,
+}

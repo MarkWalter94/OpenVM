@@ -3671,6 +3671,54 @@
           ]
         },
         {
+          "description": "Response to the agent call `observe`.",
+          "type": "object",
+          "properties": {
+            "change": {
+              "description": "Comparison with the reference; absent without a reference, or\nwhen the reference is unknown to the session (forgotten, never\ntaken, another run) or had another geometry.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ScreenChange"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "chunk_bytes": {
+              "description": "Raw bytes per chunk.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "chunks": {
+              "description": "Number of chunks of the capture.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "agent_observation"
+            },
+            "operation": {
+              "description": "Operation record.",
+              "$ref": "#/$defs/OperationRecord"
+            },
+            "screenshot": {
+              "description": "Metadata of the capture (fetch its bytes with `screenshot_chunk`).",
+              "$ref": "#/$defs/Screenshot"
+            }
+          },
+          "required": [
+            "kind",
+            "operation",
+            "screenshot",
+            "chunk_bytes",
+            "chunks"
+          ]
+        },
+        {
           "description": "Response to the agent call `screenshot_chunk`.",
           "type": "object",
           "properties": {
@@ -4159,6 +4207,85 @@
       "type": "string",
       "format": "uuid",
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "ScreenChange": {
+      "description": "Result of comparing a screen observation with an earlier one of the same\nsession (item 18). The comparison is made by the supervisor on tiles of\n[`SCREEN_TILE_PX`] pixels: `region` is the bounding box of the tiles that\ndiffer, aligned to tiles and clipped to the display.",
+      "type": "object",
+      "properties": {
+        "changed": {
+          "description": "`true` when at least one tile differs.",
+          "type": "boolean"
+        },
+        "changed_tiles": {
+          "description": "Number of differing tiles.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "reference": {
+          "description": "The observation compared with.",
+          "$ref": "#/$defs/OperationId"
+        },
+        "region": {
+          "description": "Bounding box of the differing tiles; absent when nothing changed.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScreenRegion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "total_tiles": {
+          "description": "Number of tiles of the display.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "reference",
+        "changed",
+        "changed_tiles",
+        "total_tiles"
+      ]
+    },
+    "ScreenRegion": {
+      "description": "Rectangle of the guest display in pixels (origin top left).",
+      "type": "object",
+      "properties": {
+        "height": {
+          "description": "Height (at least 1).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "width": {
+          "description": "Width (at least 1).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "x": {
+          "description": "Left edge.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "y": {
+          "description": "Top edge.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ]
     },
     "Screenshot": {
       "description": "Metadata of a screenshot produced by the backend (ROADMAP 6.4, 9). The image\nbytes travel separately (MCP image content or IPC block),\nnever as a host path.",

@@ -16,8 +16,8 @@ use serde_json::Value;
 
 use lightvm_proto::report::{AgentBaselineView, LogEntry, SessionReportSummary};
 use lightvm_proto::{
-    DisplayGeometry, ErrorCode, OperationId, OperationKind, OperationStatus, RunId, SessionId,
-    Sha256Digest, TestOutcome, UtcTimestamp, VmId, VmState,
+    DisplayGeometry, ErrorCode, OperationId, OperationKind, OperationStatus, RunId, ScreenRegion,
+    SessionId, Sha256Digest, TestOutcome, UtcTimestamp, VmId, VmState,
 };
 
 use crate::schema::schema_for;
@@ -395,6 +395,33 @@ pub enum Scale {
     Half,
 }
 
+/// Rectangle of the display in pixels (origin top left).
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegionParams {
+    /// Left edge.
+    pub x: u32,
+    /// Top edge.
+    pub y: u32,
+    /// Width (at least 1; x + width at most the display width).
+    #[schemars(range(min = 1))]
+    pub width: u32,
+    /// Height (at least 1; y + height at most the display height).
+    #[schemars(range(min = 1))]
+    pub height: u32,
+}
+
+impl From<RegionParams> for ScreenRegion {
+    fn from(r: RegionParams) -> Self {
+        Self {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        }
+    }
+}
+
 /// `vm_screenshot`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -405,6 +432,25 @@ pub struct ScreenshotParams {
     /// `full` (default) or `half`.
     #[serde(default)]
     pub scale: Option<Scale>,
+    /// Only this rectangle of the display (display pixels), cropped before
+    /// scaling.
+    #[serde(default)]
+    pub region: Option<RegionParams>,
+}
+
+/// Image returned with the observation after an input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ObserveImage {
+    /// No image (default).
+    #[default]
+    None,
+    /// The changed region (one tile of margin); no image when nothing changed.
+    Region,
+    /// The whole display at half size.
+    Half,
+    /// The whole display (half size if over the image size limit).
+    Full,
 }
 
 /// `vm_mouse_move`.
@@ -418,6 +464,14 @@ pub struct MouseMoveParams {
     pub x: u32,
     /// Y in display pixels (0 = top).
     pub y: u32,
+    /// Watch the screen up to this many ms after the input (0..=10000,
+    /// default 0 = no observation).
+    #[serde(default)]
+    #[schemars(range(max = 10000))]
+    pub observe_ms: Option<u32>,
+    /// Image with the observation: `none` (default), `region`, `half`, `full`.
+    #[serde(default)]
+    pub observe_image: Option<ObserveImage>,
 }
 
 /// Mouse button.
@@ -452,6 +506,14 @@ pub struct MouseClickParams {
     /// Double click.
     #[serde(default)]
     pub double: Option<bool>,
+    /// Watch the screen up to this many ms after the input (0..=10000,
+    /// default 0 = no observation).
+    #[serde(default)]
+    #[schemars(range(max = 10000))]
+    pub observe_ms: Option<u32>,
+    /// Image with the observation: `none` (default), `region`, `half`, `full`.
+    #[serde(default)]
+    pub observe_image: Option<ObserveImage>,
 }
 
 /// `vm_keyboard_type`.
@@ -468,6 +530,14 @@ pub struct TypeParams {
     /// Keyboard layout of the guest; only `us` is supported.
     #[serde(default)]
     pub layout: Option<String>,
+    /// Watch the screen up to this many ms after the input (0..=10000,
+    /// default 0 = no observation).
+    #[serde(default)]
+    #[schemars(range(max = 10000))]
+    pub observe_ms: Option<u32>,
+    /// Image with the observation: `none` (default), `region`, `half`, `full`.
+    #[serde(default)]
+    pub observe_image: Option<ObserveImage>,
 }
 
 /// `vm_keyboard_press`.
@@ -486,6 +556,14 @@ pub struct PressParams {
     #[serde(default)]
     #[schemars(range(min = 1, max = 20))]
     pub repeat: Option<u32>,
+    /// Watch the screen up to this many ms after the input (0..=10000,
+    /// default 0 = no observation).
+    #[serde(default)]
+    #[schemars(range(max = 10000))]
+    pub observe_ms: Option<u32>,
+    /// Image with the observation: `none` (default), `region`, `half`, `full`.
+    #[serde(default)]
+    pub observe_image: Option<ObserveImage>,
 }
 
 /// `vm_snapshot`.
@@ -749,6 +827,69 @@ pub struct ScreenshotOut {
     pub image_sha256: Sha256Digest,
     /// SHA-256 of the full PNG recorded in the session report.
     pub source_sha256: Sha256Digest,
+    /// Rectangle of the display shown (absent: the whole display).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<ScreenRegion>,
+}
+
+/// Image returned with an observation (in the image content).
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ObservedImageOut {
+    /// Rectangle of the display shown, in display pixels.
+    pub region: ScreenRegion,
+    /// Scale of the image relative to the display.
+    pub scale: Scale,
+    /// Image width.
+    pub image_width: u32,
+    /// Image height.
+    pub image_height: u32,
+    /// PNG size.
+    pub image_bytes: u64,
+    /// SHA-256 of the PNG.
+    pub image_sha256: Sha256Digest,
+}
+
+/// What the screen did after an input (`observe_ms` > 0).
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ObservationOut {
+    /// The display differs from the observation taken just before the input
+    /// (also `true` when that comparison was not possible).
+    pub changed: bool,
+    /// Changed tiles of 16x16 pixels since before the input (absent when
+    /// the comparison was not possible).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_tiles: Option<u32>,
+    /// Tiles of the display.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_tiles: Option<u32>,
+    /// Bounding box of the changed tiles in display pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<ScreenRegion>,
+    /// The display size changed (e.g. a resolution switch): no tile
+    /// comparison, `changed` is `true`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub geometry_changed: bool,
+    /// `false` when the comparison with the observation before the input
+    /// was not possible (`changed` is then `true`).
+    pub compared: bool,
+    /// The screen stopped changing (two consecutive quiet polls) before
+    /// `observe_ms` ran out.
+    pub settled: bool,
+    /// Time from the end of the input to settling or to the end of the wait.
+    pub elapsed_ms: u64,
+    /// Screen captures used (each counts as one screenshot of the session
+    /// quota).
+    pub observations: u32,
+    /// Display size of the last capture.
+    pub display: DisplayGeometry,
+    /// Last capture (an `operation_id` like a screenshot's).
+    pub operation_id: OperationId,
+    /// Image returned with the result (`observe_image`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<ObservedImageOut>,
+    /// Why no image was returned although one was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_note: Option<String>,
 }
 
 /// Mouse and key presses.
@@ -762,6 +903,13 @@ pub struct InputOut {
     pub operations: u32,
     /// Input events sent.
     pub events: u32,
+    /// Screen observation after the input (`observe_ms` > 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation: Option<ObservationOut>,
+    /// The input was delivered but the observation after it failed
+    /// (`code: message`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_error: Option<String>,
 }
 
 /// `vm_keyboard_type`.
@@ -777,6 +925,17 @@ pub struct TypeOut {
     pub layout: String,
     /// SHA-256 of the text (the text itself is never recorded).
     pub text_sha256: Sha256Digest,
+    /// Input operations sent (batches of at most 12 key events).
+    pub batches: u32,
+    /// Time spent sending the keys.
+    pub elapsed_ms: u64,
+    /// Screen observation after the input (`observe_ms` > 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation: Option<ObservationOut>,
+    /// The text was typed but the observation after it failed
+    /// (`code: message`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_error: Option<String>,
 }
 
 /// `vm_snapshot`.
@@ -980,35 +1139,35 @@ pub fn catalogue() -> Vec<ToolDef> {
         def::<ScreenshotParams, ScreenshotOut>(
             "vm_screenshot",
             "vm.screenshot",
-            "Screenshot of the running VM as a PNG image (needs vm.screenshot), with VM, run and display size. scale=half returns a half-size image; pointer coordinates are always display pixels.",
+            "Screenshot of the running VM as a PNG image (needs vm.screenshot), with VM, run and display size. scale=half returns a half-size image; region {x, y, width, height} (display pixels, inside the display) returns only that rectangle, cropped before scaling. Pointer coordinates are always display pixels.",
             true,
             false,
         ),
         def::<MouseMoveParams, InputOut>(
             "vm_mouse_move",
             "vm.mouse.move",
-            "Move the pointer to display pixel (x, y) (needs vm.input and input control handed to the session by the user).",
+            "Move the pointer to display pixel (x, y) (needs vm.input and input control handed to the session by the user). observe_ms/observe_image: as for vm_mouse_click.",
             false,
             false,
         ),
         def::<MouseClickParams, InputOut>(
             "vm_mouse_click",
             "vm.mouse.click",
-            "Click (optionally at display pixel x, y first) with the left, middle or right button; double=true for a double click (needs vm.input and input control).",
+            "Click (optionally at display pixel x, y first) with the left, middle or right button; double=true for a double click (needs vm.input and input control). Feedback: observe_ms (1-10000) captures the screen before the input, then polls it until it stops changing (settled) or observe_ms runs out, and returns observation {changed, changed_tiles, region, settled, elapsed_ms, observations}; observe_image region|half|full adds an image (region = the changed area only). Each capture counts as one screenshot of the session quota (at most 8 per call). Example: {\"x\":120,\"y\":40,\"observe_ms\":2000,\"observe_image\":\"region\"}.",
             false,
             false,
         ),
         def::<TypeParams, TypeOut>(
             "vm_keyboard_type",
             "vm.keyboard.type",
-            "Type text in the VM with the US keyboard layout (the guest must use the US layout): printable ASCII, \\n for Enter and \\t for Tab, up to 1024 characters per call; other characters are refused before anything is typed. The text is not recorded (only its length and SHA-256). Needs vm.input and input control. For a non-US guest layout, accented letters or other alphabets, prefer vm_guest_type_text when guest Tools are connected.",
+            "Type text in the VM with the US keyboard layout (the guest must use the US layout): printable ASCII, \\n for Enter and \\t for Tab, up to 1024 characters per call; other characters are refused before anything is typed. Keys go in batches of at most 12 key events every 20 ms (about 200 characters/s; one session operation per batch). The text is not recorded (only its length and SHA-256). Needs vm.input and input control. observe_ms/observe_image: as for vm_mouse_click. For a non-US guest layout, accented letters or other alphabets, prefer vm_guest_type_text when guest Tools are connected.",
             false,
             false,
         ),
         def::<PressParams, InputOut>(
             "vm_keyboard_press",
             "vm.keyboard.press",
-            "Press a key or chord, e.g. ret, esc, tab, backspace, up, f5, ctrl+alt+t, ctrl+c, alt+f4, shift+end (QEMU key names: dot, comma, slash, minus; aliases such as enter, escape, space, period are accepted; repeat up to 20). Needs vm.input and input control. Shortcuts are the application's: Ctrl+A does not select all in a classic VB6 TextBox (use home then shift+end).",
+            "Press a key or chord, e.g. ret, esc, tab, backspace, up, f5, ctrl+alt+t, ctrl+c, alt+f4, shift+end (QEMU key names: dot, comma, slash, minus; aliases such as enter, escape, space, period are accepted; repeat up to 20, sent in batches of at most 12 key events). Needs vm.input and input control. observe_ms/observe_image: as for vm_mouse_click. Shortcuts are the application's: Ctrl+A does not select all in a classic VB6 TextBox (use home then shift+end).",
             false,
             false,
         ),

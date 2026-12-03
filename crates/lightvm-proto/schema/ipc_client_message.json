@@ -182,6 +182,45 @@
           ]
         },
         {
+          "description": "Screen observation (`vm.screenshot`, item 18): the supervisor captures\nthe display like [`AgentCall::Screenshot`] (same operation kind, audit\nand quota) and keeps a tile fingerprint of it; with `reference`, the\nreply says whether and where the display changed since that earlier\nobservation of the same session. The capture becomes the session's\nlast screenshot, so its bytes can be fetched with\n[`AgentCall::ScreenshotChunk`] without a new capture.",
+          "type": "object",
+          "properties": {
+            "call": {
+              "type": "string",
+              "const": "observe"
+            },
+            "expected_run_id": {
+              "description": "Current run of the VM.",
+              "$ref": "#/$defs/RunId"
+            },
+            "operation_id": {
+              "description": "Idempotency key (also the id of this observation).",
+              "$ref": "#/$defs/OperationId"
+            },
+            "reference": {
+              "description": "Earlier observation of this session to compare with.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/OperationId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "vm_id": {
+              "description": "VM.",
+              "$ref": "#/$defs/VmId"
+            }
+          },
+          "required": [
+            "call",
+            "operation_id",
+            "vm_id",
+            "expected_run_id"
+          ]
+        },
+        {
           "description": "Chunk `index` of the last screenshot of the session.",
           "type": "object",
           "properties": {

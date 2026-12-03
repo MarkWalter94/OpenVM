@@ -887,6 +887,40 @@ impl MediaGuardPort for FakeInspector {
     }
 }
 
+/// Display of [`FakeVmBackend::screen`]: a real PNG and its geometry.
+#[derive(Clone, Debug)]
+pub struct FakeScreen {
+    /// Geometry reported with the capture.
+    pub geometry: DisplayGeometry,
+    /// PNG returned by the capture.
+    pub png: Vec<u8>,
+}
+
+impl FakeScreen {
+    /// Screen of `width` x `height` pixels painted by `pixel` (RGB).
+    pub fn paint(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 3]) -> Self {
+        let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+        for y in 0..height {
+            for x in 0..width {
+                rgb.extend_from_slice(&pixel(x, y));
+            }
+        }
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, width, height);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()
+                .and_then(|mut w| w.write_image_data(&rgb))
+                .expect("PNG of the fake screen");
+        }
+        Self {
+            geometry: DisplayGeometry { width, height },
+            png: png_bytes,
+        }
+    }
+}
+
 /// Fake VM backend: logs the calls and simulates processes that are always
 /// ready. An optional gate blocks reading the observations (done on every
 /// request that touches the engine) for queue tests.
@@ -924,6 +958,10 @@ pub struct FakeVmBackend {
     pub start_media: BTreeMap<VmId, (RunId, Vec<Box<dyn GuardedMedia>>)>,
     /// Bytes of every screenshot (a stand-in for the PNG; F4 chunked read).
     pub screenshot_png: Vec<u8>,
+    /// Display the test can change between captures (screen observations,
+    /// item 18): when set, screenshots take its PNG and geometry instead of
+    /// `screenshot_png` and [`FAKE_GEOMETRY`].
+    pub screen: Option<Arc<Mutex<FakeScreen>>>,
     /// Last screenshot per VM, taken once by the engine.
     pub last_shots: BTreeMap<VmId, (Screenshot, Vec<u8>)>,
     /// Delay of every input forwarding (stop-latency measurements: a slow
@@ -1218,7 +1256,13 @@ impl VmBackend for FakeVmBackend {
         max_bytes: u64,
     ) -> Result<Screenshot, PublicError> {
         push(&self.calls, "vm_screenshot");
-        let png = self.screenshot_png.clone();
+        let (geometry, png) = match &self.screen {
+            Some(s) => {
+                let s = lock(s);
+                (s.geometry, s.png.clone())
+            }
+            None => (FAKE_GEOMETRY, self.screenshot_png.clone()),
+        };
         if png.len() as u64 > max_bytes {
             return Err(PublicError::resource_limit(
                 "screenshot over the byte limit",
@@ -1227,7 +1271,7 @@ impl VmBackend for FakeVmBackend {
         let shot = Screenshot {
             vm_id,
             run_id,
-            geometry: FAKE_GEOMETRY,
+            geometry,
             format: ImageFormat::Png,
             sha256: {
                 use sha2::Digest as _;

@@ -114,6 +114,10 @@ name = "f4"
 required-features = ["supervisor"]
 
 [[test]]
+name = "observe"
+required-features = ["supervisor"]
+
+[[test]]
 name = "f4_real"
 required-features = ["supervisor"]
 

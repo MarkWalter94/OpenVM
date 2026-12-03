@@ -1008,3 +1008,119 @@ async fn oversized_screenshot_and_rate_limit() {
     assert_eq!(e.code, lightvm_proto::ErrorCode::NotFound);
     svc.handle.shutdown().await;
 }
+
+/// Item 18: batched typing (12 key events at most per request), repeats in
+/// batches, feedback after input with the supervisor's observations, and
+/// the screenshot region crop (item 16).
+#[tokio::test(flavor = "multi_thread")]
+async fn fast_input_feedback_and_region_crop() {
+    let svc = start_svc("f5-mcp-fast").await;
+    let mut u = ui(&svc).await;
+    let (vm, _) = vm_with_baseline(&mut u, &svc, "fast").await;
+    let (mut m, _) = session(&svc, &mut u, vm, all_caps(), true).await;
+    let v = vm.to_string();
+    m.ok("vm_start", json!({"vm_id": v}));
+    let inputs = |svc: &Svc| -> Vec<String> {
+        svc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("vm_input:"))
+            .cloned()
+            .collect()
+    };
+
+    // "Hello" = 4 + 4*2 = 12 events; " W" + "orl" = 12; "d\n" = 4.
+    let before = inputs(&svc).len();
+    let t = m.ok(
+        "vm_keyboard_type",
+        json!({"vm_id": v, "text": "Hello World\n"}),
+    );
+    assert_eq!(t["chars"], 12, "{t}");
+    assert_eq!(t["batches"], 3, "{t}");
+    assert!(t.get("observation").is_none(), "{t}");
+    assert_eq!(
+        inputs(&svc)[before..],
+        [
+            "vm_input:1280x800:12",
+            "vm_input:1280x800:12",
+            "vm_input:1280x800:4"
+        ]
+    );
+
+    // Repeats packed: 5 x ret = 10 events in one request.
+    let before = inputs(&svc).len();
+    let k = m.ok(
+        "vm_keyboard_press",
+        json!({"vm_id": v, "keys": "ret", "repeat": 5}),
+    );
+    assert_eq!(
+        (k["operations"].as_u64(), k["events"].as_u64()),
+        (Some(1), Some(10))
+    );
+    assert_eq!(inputs(&svc)[before..], ["vm_input:1280x800:10"]);
+
+    // Feedback: the fake display never changes, so the screen settles at
+    // once (before, two quiet polls, final comparison).
+    let k = m.ok(
+        "vm_keyboard_press",
+        json!({"vm_id": v, "keys": "tab", "observe_ms": 2000, "observe_image": "region"}),
+    );
+    let o = &k["observation"];
+    assert_eq!(o["changed"], false, "{k}");
+    assert_eq!(o["compared"], true, "{k}");
+    assert_eq!(o["settled"], true, "{k}");
+    assert_eq!(o["changed_tiles"], 0, "{k}");
+    assert_eq!(o["observations"], 4, "{k}");
+    assert!(o["elapsed_ms"].as_u64().unwrap() < 2000, "{k}");
+    assert!(
+        o.get("image").is_none(),
+        "nothing changed: no region image {k}"
+    );
+    let r = m.call(
+        "vm_mouse_click",
+        json!({"vm_id": v, "x": 10, "y": 10, "observe_ms": 500, "observe_image": "half"}),
+    );
+    assert_ne!(r["isError"], json!(true), "{r}");
+    assert_eq!(r["content"][0]["type"], "image", "{r}");
+    let o = &r["structuredContent"]["observation"];
+    assert_eq!(o["image"]["image_width"], 640, "{r}");
+    assert_eq!(o["image"]["scale"], "half", "{r}");
+    let t = m.ok(
+        "vm_keyboard_type",
+        json!({"vm_id": v, "text": "x", "observe_ms": 300}),
+    );
+    assert_eq!(t["observation"]["changed"], false, "{t}");
+    let e = m.err(
+        "vm_mouse_move",
+        json!({"vm_id": v, "x": 1, "y": 1, "observe_image": "full"}),
+    );
+    assert_eq!(e["code"], "invalid_argument", "{e}");
+    let e = m.err(
+        "vm_mouse_move",
+        json!({"vm_id": v, "x": 1, "y": 1, "observe_ms": 10_001}),
+    );
+    assert_eq!(e["code"], "invalid_argument", "{e}");
+
+    // Region crop of a screenshot, before scaling.
+    let r = m.call(
+        "vm_screenshot",
+        json!({"vm_id": v, "scale": "half",
+               "region": {"x": 100, "y": 50, "width": 200, "height": 100}}),
+    );
+    assert_ne!(r["isError"], json!(true), "{r}");
+    let s = &r["structuredContent"];
+    assert_eq!(
+        (s["image_width"].as_u64(), s["image_height"].as_u64()),
+        (Some(100), Some(50))
+    );
+    assert_eq!(s["region"]["x"], 100);
+    assert_eq!(s["display"]["width"], 1280);
+    let e = m.err(
+        "vm_screenshot",
+        json!({"vm_id": v, "region": {"x": 1200, "y": 0, "width": 100, "height": 10}}),
+    );
+    assert_eq!(e["code"], "invalid_argument", "{e}");
+    assert!(e["message"].as_str().unwrap().contains("1280x800"), "{e}");
+    svc.handle.shutdown().await;
+}

@@ -39,7 +39,7 @@
 //! ([`VmBackend::force_stop`]).
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -51,10 +51,11 @@ use lightvm_proto::ipc::{
 use lightvm_proto::{
     Actor, Admission, AuditAction, AuditOutcome, BackendObservation, BaselineId, Caller,
     Capability, DisplayGeometry, ErrorCode, Grant, HostCapacity, InputEvent, Label, Lease,
-    MediaEntry, MediaId, MediaKind, MediaRecord, OperationId, OperationKind, OperationRecord,
-    OperationStatus, PolicyLayer, PublicError, ResourceLimits, RevocationReport, RunId, Screenshot,
-    SessionId, SessionState, SessionToken, SnapshotId, StandingGrant, StandingGrantId,
-    TerminationCause, VmAction, VmConfig, VmId, VmRecord, VmRequest, VmState,
+    MAX_KEPT_OBSERVATIONS, MediaEntry, MediaId, MediaKind, MediaRecord, OperationId, OperationKind,
+    OperationRecord, OperationStatus, PolicyLayer, PublicError, ResourceLimits, RevocationReport,
+    RunId, ScreenChange, Screenshot, SessionId, SessionState, SessionToken, SnapshotId,
+    StandingGrant, StandingGrantId, TerminationCause, VmAction, VmConfig, VmId, VmRecord,
+    VmRequest, VmState,
 };
 use vm_core::ports::{AuditSink, CatalogStore, IdGenerator, StoredStandingGrant, VmBackend};
 use vm_core::{Core, CoreConfig, DispatchOutcome, VmStatus};
@@ -1414,6 +1415,9 @@ where
     session_meta: BTreeMap<SessionId, SessionMeta>,
     /// Last screenshot of each agent session, read back in chunks.
     shots: BTreeMap<SessionId, StoredShot>,
+    /// Tile fingerprints of the last observations of each agent session
+    /// (item 18), oldest first, at most [`MAX_KEPT_OBSERVATIONS`].
+    observations: BTreeMap<SessionId, VecDeque<KeptObservation>>,
     /// Session states at the last [`VmEngine::session_changes`].
     last_sessions: BTreeMap<SessionId, (SessionState, Option<TerminationCause>)>,
     /// Input owners at the last [`VmEngine::input_owner_changes`].
@@ -1479,6 +1483,16 @@ struct StoredShot {
     operation: OperationRecord,
     meta: Screenshot,
     png: Vec<u8>,
+    /// `Some` for a screen observation, with the comparison of its reply.
+    observation: Option<Option<ScreenChange>>,
+}
+
+/// Fingerprint of a screen observation kept for later comparisons.
+#[derive(Debug)]
+struct KeptObservation {
+    operation_id: OperationId,
+    run_id: RunId,
+    fingerprint: crate::screen_tiles::Fingerprint,
 }
 
 /// SHA-256 of a byte buffer.
@@ -1551,6 +1565,7 @@ where
             start_jobs: Vec::new(),
             session_meta: BTreeMap::new(),
             shots: BTreeMap::new(),
+            observations: BTreeMap::new(),
             last_sessions: BTreeMap::new(),
             last_owners: BTreeMap::new(),
             gate: None,
@@ -1955,6 +1970,7 @@ where
                 }
             }
             self.shots.remove(&t.session_id);
+            self.observations.remove(&t.session_id);
         }
         if !terminations.is_empty() {
             self.flush_input_releases();
@@ -2091,7 +2107,8 @@ where
 
     /// Agent screenshot: through the core queue (two checks, quota, byte
     /// limit of the grant), then the PNG from the backend, verified against
-    /// the metadata, kept for the chunked read.
+    /// the metadata, kept for the chunked read. With `observe` (item 18) the
+    /// capture is also fingerprinted and compared with the reference, if any.
     fn agent_screenshot(
         &mut self,
         caller: &Caller,
@@ -2099,10 +2116,16 @@ where
         operation_id: OperationId,
         vm_id: VmId,
         expected_run_id: RunId,
+        observe: Option<Option<OperationId>>,
     ) -> Result<ResponseBody, PublicError> {
         if let Some(shot) = self.shots.get(&session_id)
             && shot.operation.id == operation_id
         {
+            if shot.observation.is_some() != observe.is_some() {
+                return Err(PublicError::invalid_argument(
+                    "operation id already used by another call",
+                ));
+            }
             // Idempotent repeat of the same screenshot request.
             return Ok(shot_reply(shot));
         }
@@ -2136,14 +2159,62 @@ where
                 "screenshot bytes inconsistent with the metadata",
             ));
         }
+        let observation = observe.map(|reference| {
+            self.observe_capture(session_id, operation_id, &meta, &png, reference)
+        });
         let shot = StoredShot {
             operation: record,
             meta,
             png,
+            observation,
         };
         let reply = shot_reply(&shot);
         self.shots.insert(session_id, shot);
         Ok(reply)
+    }
+
+    /// Fingerprints observation `operation_id` of the session, compares it
+    /// with `reference` (a kept observation of the same run and geometry;
+    /// `None` otherwise) and keeps it, forgetting the oldest beyond
+    /// [`MAX_KEPT_OBSERVATIONS`]. An image that cannot be decoded is not kept
+    /// and compares with nothing.
+    fn observe_capture(
+        &mut self,
+        session_id: SessionId,
+        operation_id: OperationId,
+        meta: &Screenshot,
+        png: &[u8],
+        reference: Option<OperationId>,
+    ) -> Option<ScreenChange> {
+        let fingerprint = crate::screen_tiles::fingerprint_png(png);
+        if fingerprint.is_none() {
+            crate::diag!("lightvm-service: observation not decodable, not compared");
+        }
+        let kept = self.observations.entry(session_id).or_default();
+        let change = reference.and_then(|r| {
+            let old = kept
+                .iter()
+                .find(|o| o.operation_id == r && o.run_id == meta.run_id)?;
+            crate::screen_tiles::compare(&old.fingerprint, fingerprint.as_ref()?, r)
+        });
+        if let Some(fingerprint) = fingerprint {
+            kept.retain(|o| o.operation_id != operation_id);
+            kept.push_back(KeptObservation {
+                operation_id,
+                run_id: meta.run_id,
+                fingerprint,
+            });
+            while kept.len() > MAX_KEPT_OBSERVATIONS {
+                kept.pop_front();
+            }
+        }
+        change
+    }
+
+    /// Number of observations kept for a session (tests).
+    #[doc(hidden)]
+    pub fn kept_observations(&self, session_id: SessionId) -> usize {
+        self.observations.get(&session_id).map_or(0, VecDeque::len)
     }
 
     /// Forwards the queued operations of the VM. A graceful stop is started
@@ -2330,11 +2401,20 @@ fn chunk_count(len: usize) -> u32 {
 }
 
 fn shot_reply(shot: &StoredShot) -> ResponseBody {
-    ResponseBody::AgentScreenshot {
-        operation: shot.operation.clone(),
-        screenshot: shot.meta.clone(),
-        chunk_bytes: SCREENSHOT_CHUNK_BYTES,
-        chunks: chunk_count(shot.png.len()),
+    match &shot.observation {
+        None => ResponseBody::AgentScreenshot {
+            operation: shot.operation.clone(),
+            screenshot: shot.meta.clone(),
+            chunk_bytes: SCREENSHOT_CHUNK_BYTES,
+            chunks: chunk_count(shot.png.len()),
+        },
+        Some(change) => ResponseBody::AgentObservation {
+            operation: shot.operation.clone(),
+            screenshot: shot.meta.clone(),
+            chunk_bytes: SCREENSHOT_CHUNK_BYTES,
+            chunks: chunk_count(shot.png.len()),
+            change: change.clone(),
+        },
     }
 }
 
@@ -3143,6 +3223,7 @@ where
             .core
             .terminate_all_sessions(TerminationCause::EmergencyStop, false);
         self.shots.clear();
+        self.observations.clear();
         self.flush_input_releases();
         self.apply_observations();
         self.settle_pending_stops();
@@ -3723,6 +3804,7 @@ where
         };
         let report = t.report.clone();
         self.shots.remove(&id);
+        self.observations.remove(&id);
         self.execute_stops(std::slice::from_ref(&t));
         self.flush_input_releases();
         Ok(report)
@@ -3733,6 +3815,7 @@ where
         let t = self.core.terminate_all_sessions(cause, stop);
         self.execute_stops(&t);
         self.shots.clear();
+        self.observations.clear();
         self.flush_input_releases();
     }
 
@@ -3742,6 +3825,7 @@ where
         self.execute_stops(&t);
         for x in &t {
             self.shots.remove(&x.session_id);
+            self.observations.remove(&x.session_id);
         }
         self.flush_input_releases();
     }
@@ -3831,7 +3915,27 @@ where
                 operation_id,
                 vm_id,
                 expected_run_id,
-            } => self.agent_screenshot(caller, session_id, operation_id, vm_id, expected_run_id),
+            } => self.agent_screenshot(
+                caller,
+                session_id,
+                operation_id,
+                vm_id,
+                expected_run_id,
+                None,
+            ),
+            AgentCall::Observe {
+                operation_id,
+                vm_id,
+                expected_run_id,
+                reference,
+            } => self.agent_screenshot(
+                caller,
+                session_id,
+                operation_id,
+                vm_id,
+                expected_run_id,
+                Some(reference),
+            ),
             AgentCall::ScreenshotChunk {
                 operation_id,
                 index,
@@ -4075,6 +4179,7 @@ where
         for (id, state, _) in &out {
             if *state == SessionState::Terminated {
                 self.shots.remove(id);
+                self.observations.remove(id);
             }
         }
         out
