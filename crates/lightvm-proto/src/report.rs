@@ -239,11 +239,44 @@ pub enum ReportEventBody {
         outcome: crate::AuditOutcome,
         detail: crate::ToolAudit,
     },
+    /// Keyboard and mouse control of the VM moved to or away from this
+    /// session (the user took it back, gave it, or it was handed at approval).
+    InputControl {
+        /// VM.
+        vm_id: VmId,
+        /// Who holds the input now, seen from this session.
+        owner: ReportInputOwner,
+        /// What moved it.
+        by: InputControlBy,
+    },
     /// Service note (plain text).
     Note {
         /// Text.
         text: String,
     },
+}
+
+/// Holder of the VM input in a [`ReportEventBody::InputControl`] event,
+/// relative to the session of the report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportInputOwner {
+    /// The agent of this session.
+    Agent,
+    /// The local user.
+    User,
+    /// Another agent session.
+    OtherSession,
+}
+
+/// Cause of a [`ReportEventBody::InputControl`] event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InputControlBy {
+    /// The local user, from the app.
+    User,
+    /// The approval of the session (input handed with the grant).
+    Approval,
 }
 
 /// Canonical report of an agent session (`report.json`). In

@@ -1275,7 +1275,7 @@ fn pending_call(body: &Request) -> Option<PendingCall> {
     if matches!(
         call,
         AgentCall::RenewLease
-            | AgentCall::ScreenshotChunk { .. }
+            | AgentCall::ScreenshotChunk { index: 1.., .. }
             | AgentCall::ToolNote { .. }
             | AgentCall::Declare { .. }
             | AgentCall::Report { .. }
@@ -1354,11 +1354,24 @@ fn note_reply(
                 rec.error = op.error;
             }
         }
-        Ok(
-            ResponseBody::AgentScreenshot { screenshot, .. }
-            | ResponseBody::AgentObservation { screenshot, .. },
-        ) => {
+        Ok(ResponseBody::AgentScreenshot { screenshot, .. }) => {
             rec.run_id = Some(screenshot.run_id);
+            rec.screenshot = true;
+        }
+        // An observation is compared, not shown: its image enters the report
+        // only when the agent fetches its bytes (first chunk below), so the
+        // settle samples of one input do not fill the report's screenshots.
+        Ok(ResponseBody::AgentObservation { screenshot, .. }) => {
+            rec.run_id = Some(screenshot.run_id);
+        }
+        // First chunk of the session's last capture: recorded once (a
+        // screenshot already recorded by its own call is not repeated).
+        Ok(ResponseBody::ScreenshotChunk {
+            operation_id,
+            index: 0,
+            ..
+        }) => {
+            rec.operation_id = Some(*operation_id);
             rec.screenshot = true;
         }
         Ok(ResponseBody::AgentVm { vm }) => rec.run_id = vm.run_id.or(rec.run_id),

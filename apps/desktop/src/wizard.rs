@@ -94,7 +94,7 @@ pub const CHOOSE_SYSTEM_HINT: &str = "Choose the system to continue";
 /// Why Windows Vista x64 media cannot be used on a Windows host (WHPX,
 /// ADR-0027).
 pub const VISTA_X64_NOT_SUPPORTED: &str =
-    "Windows Vista 64-bit does not start on this computer (Windows host): use the 32-bit edition.";
+    "Windows Vista 64-bit does not run on this host: use the 32-bit edition.";
 
 /// Why installation media of `arch` cannot install `os` on this host.
 pub fn media_not_supported_text(os: GuestOs, arch: GuestArch) -> String {
@@ -102,7 +102,7 @@ pub fn media_not_supported_text(os: GuestOs, arch: GuestArch) -> String {
         VISTA_X64_NOT_SUPPORTED.to_owned()
     } else {
         format!(
-            "{} does not run on this computer: use installation media of another edition.",
+            "{} does not run on this host: use another edition.",
             template_name(os, Some(arch))
         )
     }
@@ -226,7 +226,7 @@ impl Bounds {
 pub fn firmware_label(f: Firmware) -> &'static str {
     match f {
         Firmware::Uefi => "UEFI",
-        Firmware::Bios => "Legacy BIOS (SeaBIOS)",
+        Firmware::Bios => "Legacy BIOS",
     }
 }
 
@@ -561,14 +561,9 @@ pub fn validate_name(name: &str, existing: &[String]) -> Result<VmName, String> 
 
 fn media_label(m: &MediaRecord) -> (String, String) {
     let date: String = m.approved_at.to_string().chars().take(10).collect();
-    let hex = m.sha256.to_hex();
     (
         m.declared_origin.as_str().to_owned(),
-        format!(
-            "{} · SHA-256 {}… · approved {date}",
-            format_bytes(m.size_bytes),
-            &hex[..12.min(hex.len())]
-        ),
+        format!("{} · added {date}", format_bytes(m.size_bytes)),
     )
 }
 
@@ -579,7 +574,7 @@ pub fn wizard_ui(ui: &mut egui::Ui, w: &mut Wizard, env: &WizardEnv<'_>) -> Opti
     theme::page_header(
         ui,
         "New VM",
-        "Guided creation of a virtual machine. Nothing is created until the last step.",
+        "Nothing is created until the last step.",
         |_| {},
     );
     steps_indicator(ui, w.step);
@@ -711,10 +706,8 @@ fn steps_indicator(ui: &mut egui::Ui, current: Step) {
 fn name_step(ui: &mut egui::Ui, w: &mut Wizard, validation: &Result<VmName, String>) -> bool {
     let p = theme::Palette::of(ui);
     ui.label(
-        egui::RichText::new(
-            "A label for the VM in LightVM: 1–64 characters, letters, digits, space, '-', '_' and '.'.",
-        )
-        .color(p.text_weak),
+        egui::RichText::new("Up to 64 letters, digits, spaces, '-', '_' or '.'.")
+            .color(p.text_weak),
     );
     ui.add_space(4.0);
     let label = ui.label(egui::RichText::new("Name").color(p.text));
@@ -723,7 +716,7 @@ fn name_step(ui: &mut egui::Ui, w: &mut Wizard, validation: &Result<VmName, Stri
             .id_salt("lightvm_wizard_name")
             .char_limit(64)
             .desired_width(320.0)
-            .hint_text("for example ubuntu-dev"),
+            .hint_text("e.g. ubuntu-dev"),
     );
     let r = r.labelled_by(label.id);
     // Accessible name of the only text field of the UI.
@@ -754,13 +747,6 @@ fn name_step(ui: &mut egui::Ui, w: &mut Wizard, validation: &Result<VmName, Stri
 
 fn system_step(ui: &mut egui::Ui, w: &mut Wizard, b: Bounds) {
     let p = theme::Palette::of(ui);
-    ui.label(
-        egui::RichText::new(
-            "Operating system that will be installed in the VM: it decides the virtual hardware.",
-        )
-        .color(p.text_weak),
-    );
-    ui.add_space(4.0);
     match &w.detected {
         Some(d) if runs(w.supported.0, d.os, d.arch) => {
             theme::status(
@@ -865,7 +851,7 @@ fn system_step(ui: &mut egui::Ui, w: &mut Wizard, b: Bounds) {
         theme::row(
             ui,
             "Firmware",
-            Some("Legacy BIOS for 32-bit media or installations that need it."),
+            Some("Legacy BIOS for 32-bit media."),
             |ui| {
                 for f in allowed {
                     ui.radio_value(&mut w.firmware, *f, firmware_label(*f));
@@ -874,7 +860,7 @@ fn system_step(ui: &mut egui::Ui, w: &mut Wizard, b: Bounds) {
         );
     } else {
         let fixed = allowed.first().copied().unwrap_or_default();
-        theme::row(ui, "Firmware", Some("Fixed by the system."), |ui| {
+        theme::row(ui, "Firmware", None, |ui| {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(firmware_text(os, fixed)).color(p.text));
         });
@@ -890,14 +876,15 @@ fn system_step(ui: &mut egui::Ui, w: &mut Wizard, b: Bounds) {
 }
 
 /// Note under the systems on x86 hosts.
-pub const X86_HOST_NOTE: &str = "Windows guests run offline by default. Windows 11 x64 is experimental and needs the Windows 11 support package (TPM 2.0 and Secure Boot). Windows 8 is not supported.";
+pub const X86_HOST_NOTE: &str = "Windows 11 (64-bit) is experimental and needs its support package. Windows 8 is not supported.";
 /// Note under the systems on Apple Silicon hosts (ADR-0028).
-pub const ARM_HOST_NOTE: &str = "Windows guests run offline, without a network adapter. On this Mac only Windows 11 ARM64 runs: bring your own installation ISO and licence.";
+pub const ARM_HOST_NOTE: &str =
+    "On this Mac only Windows 11 ARM64 runs. Bring your own ISO and licence.";
 
 fn os_choice_label(os: GuestOs) -> &'static str {
     match os {
-        GuestOs::UbuntuLtsX86_64 => "Ubuntu LTS (x86-64), the reference system",
-        GuestOs::OtherLinuxX86_64 => "Other Linux (x86-64), without compatibility guarantees",
+        GuestOs::UbuntuLtsX86_64 => "Ubuntu LTS (x86-64), recommended",
+        GuestOs::OtherLinuxX86_64 => "Other Linux (x86-64), best effort",
         GuestOs::WindowsXp => "Windows XP",
         GuestOs::WindowsVista => "Windows Vista",
         GuestOs::Windows7 => "Windows 7",
@@ -950,12 +937,12 @@ pub fn template_label(os: GuestOs, arch: Option<GuestArch>) -> String {
 
 fn insufficient_text(os: GuestOs) -> String {
     format!(
-        "Not enough free resources on this host for a {} VM: it needs at least {} of memory and {} GiB of disk.{}",
+        "Not enough free resources for {}: it needs {} RAM, {} GiB disk{}.",
         os_label(os),
         format_mib(os.min_memory_mib()),
         os.min_disk_gib(),
         if os == GuestOs::Windows11X64 {
-            " Windows 11 also needs at least 2 vCPU."
+            " and 2 vCPU"
         } else {
             ""
         }
@@ -973,9 +960,9 @@ fn media_step(
     let install = kind == MediaKind::InstallIso;
     ui.label(
         egui::RichText::new(if install {
-            "ISO image the VM boots from to install the system. LightVM uses the file where it is, without copying it: keep it in place, its SHA-256 is checked before every start."
+            "The ISO is used where it is, not copied: keep it in place."
         } else {
-            "Optional read-only ISO to bring files into the guest, for example the software to test. Used where it is, not copied."
+            "Optional read-only ISO with files for the guest."
         })
         .color(p.text_weak),
     );
@@ -1019,7 +1006,7 @@ fn media_step(
             }
         }
         if m.missing {
-            detail.push_str(" · file missing: put it back or import it again");
+            detail.push_str(" · file missing: restore or re-import it");
         }
         ui.horizontal(|ui| {
             // ADR-0029: a medium whose file is gone cannot be used.
@@ -1039,19 +1026,17 @@ fn media_step(
     }
     if let Some(e) = &env.media.error {
         let text = if e.unsupported {
-            "This supervisor does not provide the media registry yet.".to_owned()
+            "This supervisor has no media library yet.".to_owned()
         } else {
-            format!("Approved media not available: {e}")
+            format!("Media unavailable: {e}")
         };
         theme::notice(ui, &text, Tone::Warning);
     } else if list.is_empty() && env.media.loaded && install {
-        ui.label(
-            egui::RichText::new("No approved installation ISO yet: import one.").color(p.text_weak),
-        );
+        ui.label(egui::RichText::new("No installation ISO yet: import one.").color(p.text_weak));
     } else if !env.media.loaded && env.media.error.is_none() {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(egui::RichText::new("Reading the approved media…").color(p.text_weak));
+            ui.label(egui::RichText::new("Loading media…").color(p.text_weak));
         });
     }
 
@@ -1068,11 +1053,8 @@ fn media_step(
                 env.active && env.file_picker && !importing,
                 egui::Button::new(text),
             )
-            .on_hover_text(
-                "Choose an ISO file: LightVM checks it and uses it where it is, without copying it",
-            )
             .on_disabled_hover_text(if env.file_picker {
-                "An import is in progress or the supervisor is not connected"
+                "Import running or supervisor offline"
             } else {
                 "File picker not available on this platform"
             });
@@ -1090,11 +1072,9 @@ fn media_step(
     });
     if importing {
         ui.label(
-            egui::RichText::new(
-                "The file is checked and its SHA-256 is computed (it is not copied): this can take a minute for a large ISO.",
-            )
-            .small()
-            .color(p.text_weak),
+            egui::RichText::new("A large ISO can take a minute to check.")
+                .small()
+                .color(p.text_weak),
         );
     }
     if let RequestStatus::Failed(f) = env.import {
@@ -1131,13 +1111,13 @@ fn resources_step(ui: &mut egui::Ui, w: &mut Wizard, b: Bounds) {
     let p = theme::Palette::of(ui);
     let note = if b.from_host {
         format!(
-            "Bounded by this host: up to {} vCPU, {} of memory and {} GiB of disk per VM.",
+            "Host maximum: {} vCPU, {} RAM, {} GiB disk.",
             b.max_vcpus,
             format_mib(b.max_memory_mib),
             b.max_disk_gib
         )
     } else {
-        "The supervisor did not report the host capacity: it checks the limits when the VM is created.".into()
+        "Host limits unknown: checked when the VM is created.".into()
     };
     ui.label(egui::RichText::new(note).color(p.text_weak));
     let Some(os) = w.os else {
@@ -1149,7 +1129,7 @@ fn resources_step(ui: &mut egui::Ui, w: &mut Wizard, b: Bounds) {
     let (min_mem, min_disk) = (os.min_memory_mib(), os.min_disk_gib());
     ui.label(
         egui::RichText::new(format!(
-            "{} Minimum: {} of memory and {min_disk} GiB of disk.",
+            "{} Minimum: {} RAM, {min_disk} GiB disk.",
             template_label(os, arch),
             format_mib(min_mem),
         ))
@@ -1204,8 +1184,7 @@ fn resources_step(ui: &mut egui::Ui, w: &mut Wizard, b: Bounds) {
     let at_template = w.template_within(b) == Some((w.vcpus, w.memory_mib, w.disk_gib));
     let r = ui
         .add_enabled(!at_template, egui::Button::new("Reset to template"))
-        .on_hover_text("Back to the standard template of the system, within this host")
-        .on_disabled_hover_text("The resources already match the template");
+        .on_disabled_hover_text("Already at the template");
     if r.clicked() {
         w.apply_template();
         if let Some((v, m, d)) = w.template_within(b) {
@@ -1213,30 +1192,19 @@ fn resources_step(ui: &mut egui::Ui, w: &mut Wizard, b: Bounds) {
         }
     }
     ui.label(
-        egui::RichText::new(
-            "The disk grows on demand up to this size; it can be enlarged later, never shrunk.",
-        )
-        .small()
-        .color(p.text_weak),
+        egui::RichText::new("The disk can be enlarged later, never shrunk.")
+            .small()
+            .color(p.text_weak),
     );
 }
 
 fn network_step(ui: &mut egui::Ui) {
-    let p = theme::Palette::of(ui);
-    ui.label(
-        egui::RichText::new(
-            "In this version VMs have no network: nothing leaves the guest and nothing reaches it.",
-        )
-        .color(p.text_weak),
-    );
-    ui.add_space(4.0);
     let _ = ui.radio(true, "Offline: no network adapter");
     for label in [
-        "Internet through a filtered NAT: not available in this version",
-        "Bridged to the host network: not available in this version",
+        "Filtered internet (NAT): not available yet",
+        "Bridged network: not available yet",
     ] {
-        ui.add_enabled(false, egui::RadioButton::new(false, label))
-            .on_disabled_hover_text("Planned after the MVP (ROADMAP R1)");
+        ui.add_enabled(false, egui::RadioButton::new(false, label));
     }
 }
 
@@ -1279,7 +1247,7 @@ fn summary_step(ui: &mut egui::Ui, w: &Wizard, env: &WizardEnv<'_>) {
             RequestStatus::Pending => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Creating the VM and its disk…");
+                    ui.label("Creating the VM…");
                 });
             }
             RequestStatus::Failed(f) => {
@@ -1643,7 +1611,7 @@ mod tests {
     #[test]
     fn labels_of_firmware_and_hardware() {
         assert_eq!(firmware_label(Firmware::Uefi), "UEFI");
-        assert_eq!(firmware_label(Firmware::Bios), "Legacy BIOS (SeaBIOS)");
+        assert_eq!(firmware_label(Firmware::Bios), "Legacy BIOS");
         assert_eq!(
             hardware_summary(GuestOs::UbuntuLtsX86_64),
             "virtio disk, virtio display and input"
@@ -1787,11 +1755,11 @@ mod tests {
     fn media_not_supported_texts() {
         assert_eq!(
             media_not_supported_text(GuestOs::WindowsVista, GuestArch::X86_64),
-            "Windows Vista 64-bit does not start on this computer (Windows host): use the 32-bit edition."
+            "Windows Vista 64-bit does not run on this host: use the 32-bit edition."
         );
         assert_eq!(
             media_not_supported_text(GuestOs::Windows7, GuestArch::X86),
-            "Windows 7 32-bit does not run on this computer: use installation media of another edition."
+            "Windows 7 32-bit does not run on this host: use another edition."
         );
     }
 

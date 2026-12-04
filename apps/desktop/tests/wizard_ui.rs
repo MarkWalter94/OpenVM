@@ -201,15 +201,11 @@ fn full_flow_creates_the_vm() {
             "{os:?}"
         );
     }
-    assert!(!toggled(&h, "Ubuntu LTS (x86-64), the reference system"));
-    assert!(!toggled(
-        &h,
-        "Other Linux (x86-64), without compatibility guarantees"
-    ));
+    assert!(!toggled(&h, "Ubuntu LTS (x86-64), recommended"));
+    assert!(!toggled(&h, "Other Linux (x86-64), best effort"));
     h.get_by_label(lightvm_desktop::wizard::CHOOSE_SYSTEM_HINT);
     assert!(!enabled(&h, "Next"), "no system chosen");
-    h.get_by_label("Other Linux (x86-64), without compatibility guarantees")
-        .click();
+    h.get_by_label("Other Linux (x86-64), best effort").click();
     h.run_steps(4);
     h.get_by_label("virtio disk, virtio display and input");
     next(&mut h);
@@ -222,9 +218,7 @@ fn full_flow_creates_the_vm() {
 
     // Resources bounded by the host (8 CPU, 12 GiB usable, 180 GiB free).
     h.get_by_label("Step 5 of 7: Resources");
-    h.get_by_label(
-        "Bounded by this host: up to 8 vCPU, 12 GiB of memory and 180 GiB of disk per VM.",
-    );
+    h.get_by_label("Host maximum: 8 vCPU, 12 GiB RAM, 180 GiB disk.");
     for name in ["Virtual processors", "Memory", "Disk"] {
         h.get_by_role_and_label(Role::Slider, name);
     }
@@ -239,8 +233,8 @@ fn full_flow_creates_the_vm() {
     let offline = h.get_by_label("Offline: no network adapter");
     assert!(!offline.accesskit_node().is_disabled());
     for l in [
-        "Internet through a filtered NAT: not available in this version",
-        "Bridged to the host network: not available in this version",
+        "Filtered internet (NAT): not available yet",
+        "Bridged network: not available yet",
     ] {
         assert!(h.get_by_label(l).accesskit_node().is_disabled(), "{l}");
     }
@@ -267,7 +261,7 @@ fn full_flow_creates_the_vm() {
     assert_eq!((c.vcpus, c.memory_mib, c.disk_gib), (2, 2048, 20));
     assert_eq!(c.network, NetworkProfile::Offline);
     assert_eq!(c.firmware, Firmware::Uefi);
-    h.get_by_label("Creating the VM and its disk…");
+    h.get_by_label("Creating the VM…");
     assert!(!enabled(&h, "Creating…"));
 
     // Failure: shown, the wizard stays open and Create can be retried.
@@ -308,7 +302,7 @@ fn unsupported_media_registry_is_explained() {
     h.run_steps(4);
     next(&mut h);
     next(&mut h);
-    h.get_by_label("This supervisor does not provide the media registry yet.");
+    h.get_by_label("This supervisor has no media library yet.");
     assert!(!enabled(&h, "Next"));
     h.get_by_role_and_label(Role::Button, "Import ISO…").click();
     h.run_steps(4);
@@ -457,24 +451,21 @@ fn windows_media_prefills_the_system_step() {
         h.query_by_role_and_label(Role::RadioButton, "Windows 11 (ARM64)")
             .is_none()
     );
-    h.get_by_role_and_label(
-        Role::RadioButton,
-        "Ubuntu LTS (x86-64), the reference system",
-    );
+    h.get_by_role_and_label(Role::RadioButton, "Ubuntu LTS (x86-64), recommended");
     h.get_by_label(lightvm_desktop::wizard::X86_HOST_NOTE);
     assert!(toggled(&h, "Windows 10"));
     assert!(toggled(&h, "UEFI"), "x64 media: UEFI by default");
-    assert!(!toggled(&h, "Legacy BIOS (SeaBIOS)"));
+    assert!(!toggled(&h, "Legacy BIOS"));
     h.get_by_label("AHCI disk, standard VGA, USB tablet");
-    h.get_by_label("Legacy BIOS (SeaBIOS)").click();
+    h.get_by_label("Legacy BIOS").click();
     h.run_steps(4);
-    assert!(toggled(&h, "Legacy BIOS (SeaBIOS)"));
+    assert!(toggled(&h, "Legacy BIOS"));
     next(&mut h);
     next(&mut h);
 
     // Resources suggested for Windows 10.
     h.get_by_label("Step 5 of 7: Resources");
-    h.get_by_label("Template: Windows 10 64-bit — 2 vCPU, 4 GiB RAM, 64 GiB disk. Minimum: 2 GiB of memory and 32 GiB of disk.");
+    h.get_by_label("Template: Windows 10 64-bit — 2 vCPU, 4 GiB RAM, 64 GiB disk. Minimum: 2 GiB RAM, 32 GiB disk.");
     h.get_by_label("4 GiB");
     h.get_by_label("64 GiB");
     next(&mut h);
@@ -482,7 +473,7 @@ fn windows_media_prefills_the_system_step() {
 
     h.get_by_label("Step 7 of 7: Summary");
     h.get_by_label("Windows 10");
-    h.get_by_label("Legacy BIOS (SeaBIOS)");
+    h.get_by_label("Legacy BIOS");
     h.get_by_label("AHCI disk, standard VGA, USB tablet");
     h.get_by_label("Offline");
     hs.clear();
@@ -508,7 +499,7 @@ fn windows_10_x86_defaults_to_bios_and_xp_firmware_is_fixed() {
     h.run_steps(4);
     next(&mut h);
     h.get_by_label("Detected: Windows 10, 32-bit, build 19045");
-    assert!(toggled(&h, "Legacy BIOS (SeaBIOS)"), "x86 media: BIOS");
+    assert!(toggled(&h, "Legacy BIOS"), "x86 media: BIOS");
     assert!(!toggled(&h, "UEFI"));
 
     // Back to the media: another detected system is applied.
@@ -526,10 +517,10 @@ fn windows_10_x86_defaults_to_bios_and_xp_firmware_is_fixed() {
             .is_none()
     );
     assert!(
-        h.query_by_role_and_label(Role::RadioButton, "Legacy BIOS (SeaBIOS)")
+        h.query_by_role_and_label(Role::RadioButton, "Legacy BIOS")
             .is_none()
     );
-    h.get_by_label("Legacy BIOS (SeaBIOS)");
+    h.get_by_label("Legacy BIOS");
     h.get_by_label("IDE disk, standard VGA, USB tablet");
     let w = h.state().wizard().unwrap();
     assert_eq!(
@@ -552,7 +543,7 @@ fn system_change_updates_resources_until_edited() {
     h.get_by_label("Windows 7").click();
     h.run_steps(4);
     assert!(toggled(&h, "Windows 7"));
-    h.get_by_label("Legacy BIOS (SeaBIOS)");
+    h.get_by_label("Legacy BIOS");
     next(&mut h);
     next(&mut h);
     h.get_by_label("Step 5 of 7: Resources");
@@ -627,7 +618,7 @@ fn resources_start_from_the_template_and_can_be_reset() {
     next(&mut h);
     next(&mut h);
     h.get_by_label("Step 5 of 7: Resources");
-    h.get_by_label("Template: Windows 10 32-bit — 2 vCPU, 2 GiB RAM, 40 GiB disk. Minimum: 2 GiB of memory and 32 GiB of disk.");
+    h.get_by_label("Template: Windows 10 32-bit — 2 vCPU, 2 GiB RAM, 40 GiB disk. Minimum: 2 GiB RAM, 32 GiB disk.");
     h.get_by_label(lightvm_desktop::wizard::MEMORY_CAP_NOTE);
     assert!(!enabled(&h, "Reset to template"), "already at the template");
     h.get_by_role_and_label(Role::Slider, "Memory").focus();
@@ -701,11 +692,8 @@ fn windows_11_arm64_media_prefills_on_apple_silicon() {
         );
     }
     assert!(
-        h.query_by_role_and_label(
-            Role::RadioButton,
-            "Ubuntu LTS (x86-64), the reference system"
-        )
-        .is_none()
+        h.query_by_role_and_label(Role::RadioButton, "Ubuntu LTS (x86-64), recommended")
+            .is_none()
     );
     h.get_by_label(lightvm_desktop::wizard::ARM_HOST_NOTE);
     h.get_by_label("UEFI with Secure Boot");
@@ -717,7 +705,7 @@ fn windows_11_arm64_media_prefills_on_apple_silicon() {
     next(&mut h);
     h.get_by_label("Step 5 of 7: Resources");
     h.get_by_label(
-        "Template: Windows 11 ARM64 — 4 vCPU, 6 GiB RAM, 64 GiB disk. Minimum: 4 GiB of memory and 32 GiB of disk.",
+        "Template: Windows 11 ARM64 — 4 vCPU, 6 GiB RAM, 64 GiB disk. Minimum: 4 GiB RAM, 32 GiB disk.",
     );
     next(&mut h);
     next(&mut h);
@@ -799,7 +787,7 @@ fn default_offer_follows_the_build_host() {
         GuestOs::Windows11Arm64.runs_on_this_host()
     );
     assert_eq!(
-        offered(&h, "Ubuntu LTS (x86-64), the reference system"),
+        offered(&h, "Ubuntu LTS (x86-64), recommended"),
         GuestOs::UbuntuLtsX86_64.runs_on_this_host()
     );
     assert_eq!(

@@ -545,7 +545,10 @@ async fn adapter_starts_nothing_and_respects_the_access_switch() {
         "{e}"
     );
     assert!(
-        e["message"].as_str().unwrap().contains("Agents first"),
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("AI Workspace first"),
         "{e}"
     );
     // Agent access off (default at every start): refused, not turned on.

@@ -719,7 +719,9 @@ where
             .with_detail("reason", "input_owned_by_agent")),
             (Caller::Agent { session_id, .. }, Some(owner)) if owner == session_id => Ok(()),
             (Caller::Agent { .. }, _) => Err(PublicError::permission_denied(
-                "the session does not control the input of the VM",
+                "this session does not control keyboard and mouse of the VM (the user took \
+                 control back, or has not handed it over): send no input, wait and check \
+                 `input_owner` with vm.status until the user hands control back",
             )
             .with_detail("reason", "input_not_owned")),
         }

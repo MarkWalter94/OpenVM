@@ -678,3 +678,141 @@ async fn reports_survive_a_restart_and_a_lost_supervisor_is_an_infrastructure_er
     }
     svc.handle.shutdown().await;
 }
+
+/// Backlog 17: input handed at approval, taken back by the user and given
+/// back are events of the session's report; a refused agent input tells the
+/// agent the user has control; the automatic return at session end is not
+/// recorded (the report is closed by then).
+#[tokio::test(flavor = "multi_thread")]
+async fn input_control_changes_are_in_the_session_report() {
+    use lightvm_proto::ipc::InputOwner;
+    use lightvm_proto::report::{InputControlBy, ReportInputOwner};
+    use lightvm_proto::{InputBatch, InputEvent, KeyAction, QCode};
+
+    let dir = temp_dir("f5-rep-input");
+    let svc = start_in(&dir, fixture_png(None)).await;
+    let mut u = connect(&svc, &svc.ui, Role::Ui).await;
+    let vm = sample_vm(&mut u).await;
+    // `agent` approves with `give_input`.
+    let mut a = agent(&svc, &mut u, vm, None).await;
+    let sid = a.auth.session_id;
+    let run = start_vm(&mut a, vm).await;
+    let input = |run: RunId| AgentCall::Submit {
+        request: VmRequest {
+            operation_id: OperationId::new_v7(),
+            vm_id: vm,
+            expected_run_id: Some(run),
+            action: VmAction::Input(InputBatch {
+                vm_id: vm,
+                run_id: run,
+                geometry: lightvm_service::fakes::FAKE_GEOMETRY,
+                events: vec![InputEvent::Key(KeyAction {
+                    qcode: QCode::parse("a").unwrap(),
+                    down: true,
+                })],
+            }),
+        },
+    };
+    a.ok(input(run)).await;
+
+    // The user takes control: the agent is told to wait.
+    ok(
+        &mut u,
+        Request::SetInputOwner {
+            vm_id: vm,
+            owner: InputOwner::User,
+        },
+    )
+    .await;
+    match a.call(input(run)).await {
+        ServerMessage::Error {
+            error: ReplyError::Operational(e),
+            ..
+        } => {
+            assert_eq!(e.code, ErrorCode::PermissionDenied);
+            assert_eq!(
+                e.details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .map(String::as_str),
+                Some("input_not_owned")
+            );
+            assert!(
+                e.message.contains("the user took control back"),
+                "{}",
+                e.message
+            );
+            assert!(e.message.contains("wait"), "{}", e.message);
+        }
+        other => panic!("{other:?}"),
+    }
+    // The user gives it back.
+    ok(
+        &mut u,
+        Request::SetInputOwner {
+            vm_id: vm,
+            owner: InputOwner::Agent { session_id: sid },
+        },
+    )
+    .await;
+    a.ok(input(run)).await;
+
+    let inputs =
+        |events: &[lightvm_proto::report::ReportEvent]| -> Vec<(ReportInputOwner, InputControlBy)> {
+            events
+                .iter()
+                .filter_map(|e| match &e.body {
+                    ReportEventBody::InputControl { vm_id, owner, by } => {
+                        assert_eq!(*vm_id, vm);
+                        Some((*owner, *by))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+    let expected = vec![
+        (ReportInputOwner::Agent, InputControlBy::Approval),
+        (ReportInputOwner::User, InputControlBy::User),
+        (ReportInputOwner::Agent, InputControlBy::User),
+    ];
+    // Visible to the agent in vm.logs as well.
+    match a
+        .ok(AgentCall::Logs {
+            vm_id: vm,
+            after_seq: None,
+            limit: Some(50),
+        })
+        .await
+    {
+        ResponseBody::AgentLogs { entries, .. } => {
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.text == "input: the user took control"),
+                "{entries:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // Revoked: the input goes back to the user, the closed report keeps
+    // the three events.
+    ok(&mut u, Request::RevokeSession { session_id: sid }).await;
+    wait_terminated(&mut u, sid).await;
+    match ok(
+        &mut u,
+        Request::GetSessionReportEvents {
+            session_id: sid,
+            offset: 0,
+            limit: 50,
+        },
+    )
+    .await
+    {
+        ResponseBody::SessionReportEvents { events, .. } => {
+            assert_eq!(inputs(&events), expected);
+        }
+        other => panic!("{other:?}"),
+    }
+    svc.handle.shutdown().await;
+}

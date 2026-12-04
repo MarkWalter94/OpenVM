@@ -11,7 +11,7 @@ use crate::service::{BaselineList, ServiceCommand, ServiceState, SnapshotList};
 use crate::theme::{self, Tone};
 
 /// Description under the Dashboard title.
-pub const DESCRIPTION: &str = "Virtual machines of the local catalog.";
+pub const DESCRIPTION: &str = "Your virtual machines.";
 
 /// QEMU of the running supervisor, as far as the app knows it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,11 +40,12 @@ impl SupervisorQemu {
 
 /// Notice and Start hover text when the app started the supervisor without
 /// a QEMU folder.
-pub const NO_QEMU: &str = "QEMU was not found: VMs cannot start. Choose the QEMU folder in Settings → QEMU distribution, then restart the supervisor.";
+pub const NO_QEMU: &str = "QEMU not found: VMs cannot start. Choose the QEMU folder in Settings.";
 
 /// Notice and Start hover text when the supervisor was started from the
 /// command line without `--qemu-dir`.
-pub const NO_QEMU_COMMAND_LINE: &str = "The supervisor was started from the command line without --qemu-dir: VMs cannot start. Start LightVM again adding --qemu-dir with the QEMU folder.";
+pub const NO_QEMU_COMMAND_LINE: &str =
+    "Started without --qemu-dir: VMs cannot start. Restart LightVM with --qemu-dir.";
 
 /// Outcome line shown instead of "capability not available on this host"
 /// when a start was refused and the supervisor has no QEMU.
@@ -231,7 +232,7 @@ pub fn network_refused_details(s: &lightvm_proto::NetworkRefusedSummary) -> Stri
         let more = d.len().saturating_sub(SHOWN);
         if more > 0 || s.other_attempts > 0 {
             lines.push(format!(
-                "  \u{2026} {more} more destinations listed, {} attempts to destinations not listed",
+                "  \u{2026} {more} more, {} other attempts",
                 s.other_attempts
             ));
         }
@@ -246,7 +247,7 @@ pub fn network_refused_details(s: &lightvm_proto::NetworkRefusedSummary) -> Stri
         let more = n.len().saturating_sub(SHOWN);
         if more > 0 || s.other_dns_queries > 0 {
             lines.push(format!(
-                "  \u{2026} {more} more names listed, {} queries for names not listed",
+                "  \u{2026} {more} more, {} other queries",
                 s.other_dns_queries
             ));
         }
@@ -254,10 +255,7 @@ pub fn network_refused_details(s: &lightvm_proto::NetworkRefusedSummary) -> Stri
     if s.ipv6_dropped > 0 {
         lines.push(format!("IPv6 frames dropped: {}", s.ipv6_dropped));
     }
-    lines.push(
-        "Destinations and counts only, never content. Complete list in the audit at the end of the run."
-            .to_owned(),
-    );
+    lines.push("Counts only, never content.".to_owned());
     lines.join("\n")
 }
 
@@ -268,18 +266,16 @@ pub const VCPU_HALT_LABEL: &str = "Stopped on a virtual CPU error";
 pub fn vcpu_halt_text(h: &VcpuHalt) -> String {
     let what = match h.reason {
         VcpuHaltReason::InternalError if h.automatic_resets > 0 => format!(
-            "{VCPU_HALT_LABEL}: the guest hit an unrecoverable error again after {} automatic restart{}.",
+            "{VCPU_HALT_LABEL} again after {} automatic restart{}.",
             h.automatic_resets,
             if h.automatic_resets == 1 { "" } else { "s" }
         ),
         VcpuHaltReason::InternalError => {
-            format!("{VCPU_HALT_LABEL}: the guest hit an unrecoverable error.")
+            format!("{VCPU_HALT_LABEL}.")
         }
-        VcpuHaltReason::GuestPanicked => "The guest reported a crash and is stopped.".to_owned(),
+        VcpuHaltReason::GuestPanicked => "The guest crashed and is stopped.".to_owned(),
     };
-    format!(
-        "{what} Keyboard and mouse cannot reach it. Reset it, or force stop it and start it again."
-    )
+    format!("{what} Input cannot reach it. Reset or force stop it.")
 }
 
 /// Space on the host above which the VM disk is considered to hold an
@@ -333,7 +329,7 @@ fn vm_row(
     let (list, snapshots, baselines_available) = baselines;
     // A baseline operation in progress: the VM is busy.
     let busy = v.baselines.operation;
-    let busy_hover = "A baseline operation is in progress on this VM";
+    let busy_hover = "Baseline operation in progress";
     let halt = vcpu_halt(v);
     ui.horizontal(|ui| {
         ui.set_min_height(46.0);
@@ -406,7 +402,7 @@ fn vm_row(
                 // Main action: Start when stopped, orderly Stop otherwise.
                 if matches!(v.state, VmState::Stopped | VmState::Failed) {
                     let hover = if v.state == VmState::Failed {
-                        "VM in error: the supervisor brings it back to Stopped"
+                        "VM in error: returning to Stopped"
                     } else if busy.is_some() {
                         busy_hover
                     } else {
@@ -430,7 +426,7 @@ fn vm_row(
                     active && running,
                     egui::Button::new("Stop"),
                     &format!("Stop {name}"),
-                    "Orderly shutdown: the guest is asked to power off",
+                    "Asks the guest to shut down",
                 ) {
                     *choice = Some(DashboardAction::Command(ServiceCommand::Stop(v.vm_id)));
                 }
@@ -439,17 +435,17 @@ fn vm_row(
                     active && running,
                     egui::Button::new("Console"),
                     &format!("Open the console of {name}"),
-                    "Screen, keyboard and mouse of the running VM",
+                    "Screen of the running VM",
                 ) {
                     *choice = Some(DashboardAction::Console(v.vm_id));
                 }
-                let r = ui
-                    .add_enabled(active, theme::subtle("Edit"))
-                    .on_hover_text(if busy.is_some() {
+                let r = ui.add_enabled(active, theme::subtle("Edit")).on_hover_text(
+                    if busy.is_some() {
                         busy_hover
                     } else {
-                        "Resources and limits (editable while the VM is stopped)"
-                    });
+                        "Resources and limits"
+                    },
+                );
                 theme::accessible_name(&r, WidgetType::Button, &format!("Edit {name}"));
                 if r.clicked() {
                     *choice = Some(DashboardAction::Edit(v.vm_id));
@@ -459,25 +455,21 @@ fn vm_row(
                         ui.set_min_width(180.0);
                         let force = ui
                             .add_enabled(v.state.has_process(), egui::Button::new("Force stop…"))
-                            .on_hover_text("Terminates the VM at once, like pulling the plug");
+                            .on_hover_text("Like pulling the plug");
                         if force.clicked() {
                             *choice = Some(DashboardAction::Confirm(Confirm::ForceStop(v.vm_id)));
                         }
                         let reset = ui
                             .add_enabled(running && v.run_id.is_some(), egui::Button::new("Reset…"))
-                            .on_hover_text("Restarts the guest at once, like the reset button");
+                            .on_hover_text("Like the reset button");
                         if reset.clicked() {
                             *choice = Some(DashboardAction::Confirm(Confirm::Reset(v.vm_id)));
                         }
                         ui.separator();
                         let b = ui
                             .add_enabled(baselines_available, egui::Button::new("Baselines…"))
-                            .on_hover_text(
-                                "Read-only copies of the disk taken with the VM off: create, restore, delete",
-                            )
-                            .on_disabled_hover_text(
-                                "Not available: the supervisor has no QEMU disk image tool",
-                            );
+                            .on_hover_text("Saved copies of the disk, VM off")
+                            .on_disabled_hover_text("Needs the QEMU disk image tool");
                         theme::accessible_name(
                             &b,
                             WidgetType::Button,
@@ -487,13 +479,12 @@ fn vm_row(
                             *choice = Some(DashboardAction::Baselines(v.vm_id));
                         }
                         let s = ui
-                            .add_enabled(baselines_available, egui::Button::new("Snapshots\u{2026}"))
-                            .on_hover_text(
-                                "Named points of the disk, as in VMware: take, revert to, delete; no memory is saved",
+                            .add_enabled(
+                                baselines_available,
+                                egui::Button::new("Snapshots\u{2026}"),
                             )
-                            .on_disabled_hover_text(
-                                "Not available: the supervisor has no QEMU disk image tool",
-                            );
+                            .on_hover_text("Named disk states; memory is not saved")
+                            .on_disabled_hover_text("Needs the QEMU disk image tool");
                         theme::accessible_name(
                             &s,
                             WidgetType::Button,
@@ -508,7 +499,7 @@ fn vm_row(
                                 v.state == VmState::Stopped && busy.is_none(),
                                 egui::Button::new(egui::RichText::new("Delete…").color(p.danger)),
                             )
-                            .on_hover_text("Removes the VM, its disk and its baselines (only when stopped)")
+                            .on_hover_text("Removes the VM, its disk and baselines")
                             .on_disabled_hover_text("Stop the VM to delete it");
                         if delete.clicked() {
                             *choice = Some(DashboardAction::Confirm(Confirm::Delete(v.vm_id)));
@@ -532,7 +523,7 @@ fn vm_row(
                 active && v.run_id.is_some(),
                 egui::Button::new("Reset…"),
                 &format!("Reset {name}"),
-                "Restarts the guest, like the reset button",
+                "Like the reset button",
             ) {
                 *choice = Some(DashboardAction::Confirm(Confirm::Reset(v.vm_id)));
             }
@@ -541,7 +532,7 @@ fn vm_row(
                 active,
                 egui::Button::new("Force stop…"),
                 &format!("Force stop {name}"),
-                "Terminates the VM at once; then start it again",
+                "Then start it again",
             ) {
                 *choice = Some(DashboardAction::Confirm(Confirm::ForceStop(v.vm_id)));
             }
@@ -566,11 +557,9 @@ fn vm_row(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(
-                egui::RichText::new(
-                    "Installation finished? Remove the installation media so the VM boots from its disk.",
-                )
-                .small()
-                .color(p.text_weak),
+                egui::RichText::new("Installation done? Remove the ISO to boot from disk.")
+                    .small()
+                    .color(p.text_weak),
             );
             let r = ui.add_enabled(
                 active && busy.is_none(),
@@ -617,7 +606,7 @@ pub fn dashboard_with_qemu_ui(
         let stop = theme::danger(ui, "Emergency Stop");
         if ui
             .add_enabled(active, stop)
-            .on_hover_text("Immediately terminates all VMs and revokes the agent sessions")
+            .on_hover_text("Stops all VMs and agent sessions now")
             .clicked()
         {
             choice = Some(DashboardAction::Command(ServiceCommand::EmergencyStop));
@@ -630,16 +619,13 @@ pub fn dashboard_with_qemu_ui(
         }
         if ui
             .add_enabled(active, theme::primary(ui, "New VM"))
-            .on_hover_text("Guided creation: name, system, installation ISO, resources")
             .clicked()
         {
             choice = Some(DashboardAction::NewVm);
         }
         if ui
             .add_enabled(active, egui::Button::new(crate::vmware_import::TITLE))
-            .on_hover_text(
-                "Convert a VMware Workstation or Player VM (.vmx) into a new VM; the VMware files are not modified",
-            )
+            .on_hover_text("From a .vmx file; the VMware files are not changed")
             .clicked()
         {
             choice = Some(DashboardAction::ImportVmware);
@@ -711,7 +697,7 @@ pub fn dashboard_with_qemu_ui(
             crate::empty_state(
                 ui,
                 "No virtual machines yet.",
-                "Choose New VM: the wizard asks for a name, the installation ISO and the resources.",
+                "Choose New VM to create one.",
             );
             return;
         }

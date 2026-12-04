@@ -22,13 +22,14 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use lightvm_proto::ipc::InputOwner;
 use lightvm_proto::report::{
-    AgentDeclaration, FixtureMarker, LogEntry, LogSource, MAX_DECLARATION_CHARS, MAX_LOG_ENTRIES,
-    MAX_QEMU_LOG_LINES, MAX_RATIONALE_CHARS, MAX_REPORT_EVENTS, MAX_REPORT_EVENTS_PAGE,
-    MAX_REPORT_SCREENSHOT_BYTES, MAX_REPORT_SCREENSHOTS, MAX_REPORTS_KEPT, MAX_TOOL_NAME_CHARS,
-    MAX_TOOL_NOTE_DETAIL_BYTES, OutcomeSource, REPORT_FORMAT, ReportBaseline, ReportEvent,
-    ReportEventBody, ReportFormat, ReportVersions, SessionReport, SessionReportSummary,
-    SessionVerifier, Verdict,
+    AgentDeclaration, FixtureMarker, InputControlBy, LogEntry, LogSource, MAX_DECLARATION_CHARS,
+    MAX_LOG_ENTRIES, MAX_QEMU_LOG_LINES, MAX_RATIONALE_CHARS, MAX_REPORT_EVENTS,
+    MAX_REPORT_EVENTS_PAGE, MAX_REPORT_SCREENSHOT_BYTES, MAX_REPORT_SCREENSHOTS, MAX_REPORTS_KEPT,
+    MAX_TOOL_NAME_CHARS, MAX_TOOL_NOTE_DETAIL_BYTES, OutcomeSource, REPORT_FORMAT, ReportBaseline,
+    ReportEvent, ReportEventBody, ReportFormat, ReportInputOwner, ReportVersions, SessionReport,
+    SessionReportSummary, SessionVerifier, Verdict,
 };
 use lightvm_proto::{
     CapabilitySet, ErrorCode, GuestOs, OperationId, PolicyRevision, PublicError, Quotas, RunId,
@@ -636,6 +637,47 @@ impl ReportStore {
                 );
                 l.dirty = true;
             }
+        }
+    }
+
+    /// The input of a VM moved from `previous` to `owner`: recorded in the
+    /// live report of the session that lost it and of the one that gained
+    /// it. A terminated session's report is closed: the automatic return of
+    /// the input at the end of a session is in the audit only.
+    pub(crate) fn input_control(
+        &mut self,
+        vm_id: VmId,
+        previous: InputOwner,
+        owner: InputOwner,
+        by: InputControlBy,
+    ) {
+        if previous == owner {
+            return;
+        }
+        let now = UtcTimestamp::now();
+        let mut record = |id: SessionId, holder: ReportInputOwner| {
+            if let Some(l) = self.live_mut(id) {
+                Self::push(
+                    &mut l.report,
+                    now,
+                    ReportEventBody::InputControl {
+                        vm_id,
+                        owner: holder,
+                        by,
+                    },
+                );
+                l.dirty = true;
+            }
+        };
+        if let InputOwner::Agent { session_id } = previous {
+            let holder = match owner {
+                InputOwner::User => ReportInputOwner::User,
+                InputOwner::Agent { .. } => ReportInputOwner::OtherSession,
+            };
+            record(session_id, holder);
+        }
+        if let InputOwner::Agent { session_id } = owner {
+            record(session_id, ReportInputOwner::Agent);
         }
     }
 
@@ -1310,6 +1352,18 @@ pub(crate) fn event_text(b: &ReportEventBody) -> String {
             plain(detail.feature.as_str(), 64),
             detail.bytes.unwrap_or(0)
         ),
+        ReportEventBody::InputControl { owner, by, .. } => match (owner, by) {
+            (ReportInputOwner::Agent, InputControlBy::Approval) => {
+                "input: control given to the agent at approval".into()
+            }
+            (ReportInputOwner::Agent, InputControlBy::User) => {
+                "input: the user gave control to the agent".into()
+            }
+            (ReportInputOwner::User, _) => "input: the user took control".into(),
+            (ReportInputOwner::OtherSession, _) => {
+                "input: the user gave control to another agent session".into()
+            }
+        },
         ReportEventBody::Note { text } => format!("note: {}", plain(text, 512)),
     }
 }
@@ -1792,6 +1846,58 @@ mod tests {
         assert_eq!(shots(&s), 1);
         s.screenshot(id, OperationId::new_v7(), &meta, &png);
         assert_eq!(shots(&s), 2);
+    }
+
+    /// Input control changes land in the report of the session that gains
+    /// or loses the input; a closed report records nothing more.
+    #[test]
+    fn input_control_is_recorded_in_the_sessions_concerned() {
+        let mut s = ReportStore::new(None);
+        let a = open_report(&mut s);
+        let b = open_report(&mut s);
+        let vm = s.live[&a].report.vm_id;
+        let agent = |session_id| InputOwner::Agent { session_id };
+        let inputs = |s: &ReportStore, id: SessionId| -> Vec<(ReportInputOwner, InputControlBy)> {
+            s.full(id)
+                .unwrap()
+                .events
+                .iter()
+                .filter_map(|e| match e.body {
+                    ReportEventBody::InputControl { owner, by, .. } => Some((owner, by)),
+                    _ => None,
+                })
+                .collect()
+        };
+        s.input_control(vm, InputOwner::User, agent(a), InputControlBy::Approval);
+        s.input_control(vm, agent(a), agent(a), InputControlBy::User);
+        s.input_control(vm, agent(a), InputOwner::User, InputControlBy::User);
+        s.input_control(vm, InputOwner::User, agent(a), InputControlBy::User);
+        s.input_control(vm, agent(a), agent(b), InputControlBy::User);
+        use InputControlBy as By;
+        use ReportInputOwner as O;
+        assert_eq!(
+            inputs(&s, a),
+            vec![
+                (O::Agent, By::Approval),
+                (O::User, By::User),
+                (O::Agent, By::User),
+                (O::OtherSession, By::User),
+            ]
+        );
+        assert_eq!(inputs(&s, b), vec![(O::Agent, By::User)]);
+        assert!(s.session_changed(
+            b,
+            SessionState::Terminated,
+            Some(TerminationCause::Completed)
+        ));
+        s.input_control(vm, agent(b), InputOwner::User, InputControlBy::User);
+        assert_eq!(inputs(&s, b).len(), 1);
+        let text = event_text(&ReportEventBody::InputControl {
+            vm_id: vm,
+            owner: O::User,
+            by: By::User,
+        });
+        assert_eq!(text, "input: the user took control");
     }
 
     #[test]

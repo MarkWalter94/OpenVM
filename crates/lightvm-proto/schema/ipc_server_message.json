@@ -1291,6 +1291,21 @@
         "disk_controller"
       ]
     },
+    "InputControlBy": {
+      "description": "Cause of a [`ReportEventBody::InputControl`] event.",
+      "oneOf": [
+        {
+          "description": "The local user, from the app.",
+          "type": "string",
+          "const": "user"
+        },
+        {
+          "description": "The approval of the session (input handed with the grant).",
+          "type": "string",
+          "const": "approval"
+        }
+      ]
+    },
     "InputOwner": {
       "description": "Owner of the input of a VM: the user or one agent session, never both.",
       "oneOf": [
@@ -2648,6 +2663,34 @@
           ]
         },
         {
+          "description": "Keyboard and mouse control of the VM moved to or away from this\nsession (the user took it back, gave it, or it was handed at approval).",
+          "type": "object",
+          "properties": {
+            "by": {
+              "description": "What moved it.",
+              "$ref": "#/$defs/InputControlBy"
+            },
+            "kind": {
+              "type": "string",
+              "const": "input_control"
+            },
+            "owner": {
+              "description": "Who holds the input now, seen from this session.",
+              "$ref": "#/$defs/ReportInputOwner"
+            },
+            "vm_id": {
+              "description": "VM.",
+              "$ref": "#/$defs/VmId"
+            }
+          },
+          "required": [
+            "kind",
+            "vm_id",
+            "owner",
+            "by"
+          ]
+        },
+        {
           "description": "Service note (plain text).",
           "type": "object",
           "properties": {
@@ -2683,6 +2726,26 @@
           "description": "Markdown view (texts escaped).",
           "type": "string",
           "const": "markdown"
+        }
+      ]
+    },
+    "ReportInputOwner": {
+      "description": "Holder of the VM input in a [`ReportEventBody::InputControl`] event,\nrelative to the session of the report.",
+      "oneOf": [
+        {
+          "description": "The agent of this session.",
+          "type": "string",
+          "const": "agent"
+        },
+        {
+          "description": "The local user.",
+          "type": "string",
+          "const": "user"
+        },
+        {
+          "description": "Another agent session.",
+          "type": "string",
+          "const": "other_session"
         }
       ]
     },

@@ -1,10 +1,10 @@
 //! Pairing file for agent clients (F4, ADR-0006).
 //!
 //! An agent client (the LightVM MCP adapter, F5) connects to the supervisor
-//! with a **pairing credential** issued on the user's request
-//! (`create_pairing_credential`). The credential grants no VM permission:
-//! it only lets the client ask for a session, which the user then approves
-//! in the app with a verification code.
+//! with a **pairing credential** the app requests while agent access is on
+//! (`create_pairing_credential`, renewed before it expires, ADR-0040). The
+//! credential grants no VM permission: it only lets the client ask for a
+//! session, which the user then allows in the app.
 //!
 //! The credential is never shown, copied to the clipboard or logged.
 //! It goes to a file only the

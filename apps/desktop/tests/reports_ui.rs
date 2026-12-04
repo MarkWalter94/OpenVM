@@ -220,43 +220,43 @@ fn session_page_shows_each_outcome_and_where_it_comes_from() {
             TestOutcome::Passed,
             OutcomeSource::Verifier,
             Some(TerminationCause::Completed),
-            "Decided by the automatic verifier \u{201c}fixture_marker v1\u{201d}.",
+            "Decided by the verifier \u{201c}fixture_marker v1\u{201d}.",
         ),
         (
             TestOutcome::Failed,
             OutcomeSource::User,
             Some(TerminationCause::Completed),
-            "Your verdict, recorded as decided by \u{201c}local user\u{201d} on 2026-10-11 09:11 UTC.",
+            "Your verdict on 2026-10-11 09:11 UTC.",
         ),
         (
             TestOutcome::Inconclusive,
             OutcomeSource::Termination,
             Some(TerminationCause::ClientLost),
-            "Default from how the session ended (the agent disconnected; its VM was stopped). Nobody judged it yet.",
+            "Set by how the session ended (the agent disconnected; its VM was stopped). Not judged yet.",
         ),
         (
             TestOutcome::Cancelled,
             OutcomeSource::Termination,
             Some(TerminationCause::Revoked),
-            "Default from how the session ended (revoked by you). Nobody judged it yet.",
+            "Set by how the session ended (revoked by you). Not judged yet.",
         ),
         (
             TestOutcome::TimedOut,
             OutcomeSource::Termination,
             Some(TerminationCause::GrantExpired),
-            "Default from how the session ended (time limit reached). Nobody judged it yet.",
+            "Set by how the session ended (time limit reached). Not judged yet.",
         ),
         (
             TestOutcome::InfrastructureError,
             OutcomeSource::Termination,
             Some(TerminationCause::VmTerminated),
-            "Default from how the session ended (the VM stopped). Nobody judged it yet.",
+            "Set by how the session ended (the VM stopped). Not judged yet.",
         ),
         (
             TestOutcome::Inconclusive,
             OutcomeSource::Pending,
             None,
-            "Pending: the session is still running. Until it ends the outcome reads inconclusive.",
+            "Pending: the session is still running.",
         ),
     ];
     for (outcome, source, termination, text) in cases {
@@ -286,7 +286,7 @@ fn session_page_shows_each_outcome_and_where_it_comes_from() {
         ));
         h.get_by_label(text);
         // Limits, policy, versions and evidence of the report.
-        h.get_by_label("See the screen (screenshots)");
+        h.get_by_label("Take screenshots");
         h.get_by_label_contains(
             "LightVM service 0.0.0 \u{b7} IPC protocol 1 \u{b7} MCP 2025-11-25",
         );
@@ -297,7 +297,7 @@ fn session_page_shows_each_outcome_and_where_it_comes_from() {
             enabled(&h, "Delete the report and its screenshots"),
             termination.is_some()
         );
-        h.get_by_label("Reading the events\u{2026}");
+        h.get_by_label("Loading events\u{2026}");
         assert_eq!(common::text_fields(&h), 0);
     }
 }
@@ -319,7 +319,7 @@ fn agent_declaration_is_labelled_as_a_claim_not_the_outcome() {
     let mut h = harness(app);
     open_report(&mut h, CLIENT);
     h.get_by_label("Agent's declaration");
-    h.get_by_label_contains("What the agent claims about its own work. It is not the outcome");
+    h.get_by_label_contains("The agent's own claim. It never sets the outcome");
     h.get_by_label("The agent claims: passed");
     // Plain text, never markup.
     h.get_by_label("<b>All done</b>, the file is saved");
@@ -327,7 +327,7 @@ fn agent_declaration_is_labelled_as_a_claim_not_the_outcome() {
     h.get_by_label("Outcome: Inconclusive, from how the session ended");
     assert!(h.query_by_label_contains("Outcome: Passed").is_none());
     // Its event says the same.
-    h.get_by_label("The agent declared passed (its claim, not the outcome)");
+    h.get_by_label("The agent claimed passed (not the outcome)");
 }
 
 #[test]
@@ -356,7 +356,7 @@ fn events_are_paged_and_screenshots_are_read_only_on_request() {
     }));
     // No screenshot read until the user asks for one.
     assert!(actions(&hs).is_empty());
-    h.get_by_label_contains("shown here only when you press Show");
+    h.get_by_label_contains("They may show anything on the guest screen");
     click(&mut h, "Show screenshot 1");
     assert_eq!(
         actions(&hs),
@@ -366,7 +366,7 @@ fn events_are_paged_and_screenshots_are_read_only_on_request() {
         }]
     );
     assert_eq!(h.state().shown_shot(), Some((session_id(1), 0)));
-    h.get_by_label("Reading the screenshot\u{2026}");
+    h.get_by_label("Loading screenshot\u{2026}");
     hs.update(|s| {
         s.reports
             .set_shot(session_id(1), 0, RequestStatus::Done(shot_image()));
@@ -407,7 +407,7 @@ fn verdict_is_explicit_attributed_and_confirmed() {
     open_report(&mut h, CLIENT);
     click(&mut h, "Set your verdict");
     assert!(h.state().dialog_open());
-    h.get_by_label_contains("recorded as decided by \u{201c}local user\u{201d}");
+    h.get_by_label_contains("It replaces the outcome");
     h.get_by_label_contains("(now cancelled, from how the session ended)");
     // No free text, nothing chosen in advance.
     assert_eq!(common::text_fields(&h), 0);
@@ -428,7 +428,7 @@ fn verdict_is_explicit_attributed_and_confirmed() {
             rationale: USER_VERDICT_RATIONALE.into(),
         }]
     );
-    h.get_by_label("Waiting for the supervisor…");
+    h.get_by_label("Working…");
     // The supervisor records it: the report now carries the user's verdict.
     hs.update(|s| {
         let r = report(
@@ -451,7 +451,7 @@ fn verdict_is_explicit_attributed_and_confirmed() {
     assert!(!h.state().dialog_open());
     h.get_by_label("Your verdict was recorded.");
     h.get_by_label("Outcome: Failed, your verdict");
-    h.get_by_label("Verdict history (the last one is the outcome)");
+    h.get_by_label("Verdict history");
     h.get_by_label_contains("local user: Judged by the local user");
 }
 
@@ -461,9 +461,9 @@ fn automatic_check_is_confirmed_and_needs_a_screenshot() {
     let mut h = harness(a);
     open_report(&mut h, CLIENT);
     click(&mut h, "Run the automatic check");
-    h.get_by_label_contains("LightVM test fixture screen");
+    h.get_by_label_contains("Checks the last screenshot for the test fixture marker");
     assert!(!enabled(&h, "Run check"));
-    tap(&mut h, "The marker should be on screen");
+    tap(&mut h, "Marker on screen");
     click(&mut h, "Run check");
     assert_eq!(
         actions(&hs),
@@ -515,15 +515,10 @@ fn export_goes_through_the_save_dialog_and_says_where_it_was_written() {
     open_report(&mut h, CLIENT);
     click(&mut h, "Export the report");
     h.get_by_label("Export the session report");
-    h.get_by_label_contains("Typed text is never in it, only");
-    tap(&mut h, "JSON, the canonical report for tools");
-    tap(
-        &mut h,
-        "Also save the 2 stored screenshots in a folder next to it",
-    );
-    h.get_by_label(
-        "Screenshots can show anything that was on the guest screen, passwords included.",
-    );
+    h.get_by_label_contains("Typed text is never included");
+    tap(&mut h, "JSON");
+    tap(&mut h, "Include the 2 screenshots");
+    h.get_by_label("Screenshots may show passwords.");
     // The user cancels the save dialog: nothing is sent, the dialog stays.
     click(&mut h, "Choose where to save\u{2026}");
     assert_eq!(
@@ -552,7 +547,7 @@ fn export_goes_through_the_save_dialog_and_says_where_it_was_written() {
         include_screenshots: true,
     };
     assert_eq!(actions(&hs), [export(false)]);
-    h.get_by_label("Waiting for the supervisor…");
+    h.get_by_label("Working…");
     // The file exists: the user is asked before it is replaced.
     set_action(
         &hs,
@@ -563,7 +558,7 @@ fn export_goes_through_the_save_dialog_and_says_where_it_was_written() {
         )),
     );
     h.run_steps(4);
-    h.get_by_label_contains("A file with this name already exists there.");
+    h.get_by_label_contains("This file already exists. Replace it?");
     hs.clear();
     click(&mut h, "Replace the file");
     assert_eq!(actions(&hs), [export(true)]);
@@ -581,7 +576,7 @@ fn export_goes_through_the_save_dialog_and_says_where_it_was_written() {
     h.run_steps(4);
     h.get_by_label("Report exported");
     let written = format!(
-        "Report written to {shown} (18.0 KiB, SHA-256 7777777777777777\u{2026}). 2 screenshots written to the folder session-screenshots next to it."
+        "Saved to {shown} (18.0 KiB, SHA-256 7777777777777777\u{2026}). 2 screenshots in session-screenshots."
     );
     let written = written.as_str();
     // In the dialog (and on the page behind it).
@@ -611,7 +606,7 @@ fn report_is_deleted_only_after_confirmation() {
     open_report(&mut h, CLIENT);
     click(&mut h, "Delete the report and its screenshots");
     h.get_by_label("Delete the report?");
-    h.get_by_label_contains("its 2 stored screenshots are removed from this computer. Copies you exported are not touched. This cannot be undone.");
+    h.get_by_label_contains("with 2 screenshots. Exported copies stay. This cannot be undone.");
     click(&mut h, "Cancel");
     assert!(actions(&hs).is_empty());
     click(&mut h, "Delete the report and its screenshots");
@@ -630,7 +625,7 @@ fn report_is_deleted_only_after_confirmation() {
     assert!(!h.state().dialog_open());
     // Back on the workspace, the report gone from the history.
     assert_eq!(h.state().agent_session(), None);
-    h.get_by_label("Report deleted, with its stored screenshots.");
+    h.get_by_label("Report deleted.");
     h.get_by_label("No session reports yet.");
 }
 
@@ -669,12 +664,12 @@ fn workspace_shows_the_live_session_and_its_screen_only_on_request() {
     let mut h = harness(app);
     click(&mut h, Section::Agents.label());
     h.get_by_label("Current session");
-    h.get_by_label("Objective stated by the agent");
+    h.get_by_label("Agent's purpose");
     h.get_by_label(
         "12 of 10,000 operations \u{b7} 340 of 200,000 input events \u{b7} 4 of 2,000 screenshots",
     );
     h.get_by_label("Agent: reset the VM \u{2014} refused (permission_denied)");
-    h.get_by_label("Last 5 of 42 actions recorded by LightVM; all of them are in the report.");
+    h.get_by_label("Last 5 of 42 actions.");
     // The live report is re-read (no event per agent action).
     let sent = hs.sent();
     assert!(sent.contains(&ServiceCommand::GetSessionReport(session_id(1))));

@@ -32,7 +32,8 @@ pub struct ConfirmSpec {
     pub destructive: bool,
 }
 
-fn frame(ui: &egui::Ui) -> egui::Frame {
+/// Frame of the dialogs (also the one-click agent approval).
+pub(crate) fn frame(ui: &egui::Ui) -> egui::Frame {
     let p = theme::Palette::of(ui);
     egui::Frame::new()
         .fill(p.surface)
@@ -117,7 +118,7 @@ pub fn confirm_custom(
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Waiting for the supervisor…");
+                    ui.label("Working…");
                 });
             }
             ui.add_space(16.0);
@@ -217,7 +218,7 @@ pub fn close(ui: &egui::Ui, view: &CloseView, focus_cancel: bool) -> Option<Choi
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
-                                "{}. LightVM asks the guests to shut down in an orderly way, terminates the ones that do not within the supervisor's timeout, then quits.",
+                                "{}. LightVM shuts them down, forcing any that hang, then quits.",
                                 names.join(", ")
                             ))
                             .color(p.text_weak),
@@ -225,14 +226,26 @@ pub fn close(ui: &egui::Ui, view: &CloseView, focus_cancel: bool) -> Option<Choi
                         .wrap(),
                     );
                     ui.add_space(16.0);
-                    buttons(ui, "Stop them and quit", false, true, true, focus_cancel, &mut choice);
+                    buttons(
+                        ui,
+                        "Stop them and quit",
+                        false,
+                        true,
+                        true,
+                        focus_cancel,
+                        &mut choice,
+                    );
                 }
                 CloseView::Stopping {
                     vms,
                     stopped,
                     elapsed_s,
                 } => {
-                    ui.label(egui::RichText::new("Stopping the VMs…").size(17.0).color(p.text));
+                    ui.label(
+                        egui::RichText::new("Stopping the VMs…")
+                            .size(17.0)
+                            .color(p.text),
+                    );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -249,11 +262,15 @@ pub fn close(ui: &egui::Ui, view: &CloseView, focus_cancel: bool) -> Option<Choi
                     }
                 }
                 CloseView::Finishing => {
-                    ui.label(egui::RichText::new("Closing LightVM…").size(17.0).color(p.text));
+                    ui.label(
+                        egui::RichText::new("Closing LightVM…")
+                            .size(17.0)
+                            .color(p.text),
+                    );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Stopping the supervisor.");
+                        ui.label("Stopping the service.");
                     });
                 }
             }

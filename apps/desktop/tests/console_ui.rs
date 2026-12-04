@@ -279,8 +279,7 @@ fn vcpu_halt_replaces_the_input_refusal_code() {
     steps(&mut h);
     assert!(h.query_by_label("input refused: state_conflict").is_none());
     h.get_by_label(
-        "Stopped on a virtual CPU error: the guest hit an unrecoverable error. Keyboard and \
-         mouse cannot reach it. Reset it, or force stop it and start it again.",
+        "Stopped on a virtual CPU error. Input cannot reach it. Reset or force stop it.",
     );
 }
 
@@ -378,7 +377,7 @@ fn empty_states_and_ticket_request() {
     h.get_by_role_and_label(Role::Button, "Console").click();
     steps(&mut h);
     h.get_by_label("No console connected.");
-    h.get_by_label("No VM is running. Start one from the Dashboard, then choose Console.");
+    h.get_by_label("No VM is running. Start one from the Dashboard.");
     assert_eq!(h.query_all_by_role(Role::Image).count(), 0);
 
     // The VM starts: Dashboard "Console" requests the ticket.
@@ -412,7 +411,7 @@ fn empty_states_and_ticket_request() {
     hs.clear();
     steps(&mut h);
     h.get_by_label("The console is not available.");
-    h.get_by_label("This supervisor does not provide display tickets yet.");
+    h.get_by_label("Not supported by this supervisor.");
     std::thread::sleep(std::time::Duration::from_millis(3100));
     steps(&mut h);
     assert!(hs.sent().is_empty(), "no retry after unsupported");

@@ -134,12 +134,10 @@ pub fn missing(session: Session, present: impl Fn(&str) -> bool) -> Vec<Vec<Libr
 
 /// Error message for the user.
 pub fn message(session: Session, missing: &[Vec<Library>], cause: Option<&str>) -> String {
-    let mut s = String::from(
-        "LightVM cannot open the window: system libraries loaded at runtime are missing.\n",
-    );
-    s.push_str(&format!("Detected graphical session: {session:?}.\n"));
+    let mut s = String::from("LightVM cannot open the window: system libraries are missing.\n");
+    s.push_str(&format!("Graphical session: {session:?}.\n"));
     if missing.is_empty() {
-        s.push_str("The preflight check found no missing libraries; check anyway:\n");
+        s.push_str("No missing library found; check these:\n");
         for g in required_groups(session) {
             s.push_str(&group_line(&g));
         }
@@ -158,7 +156,7 @@ pub fn message(session: Session, missing: &[Vec<Library>], cause: Option<&str>) 
         ));
     }
     if session == Session::NoSession {
-        s.push_str("No graphical session: neither WAYLAND_DISPLAY nor DISPLAY is set.\n");
+        s.push_str("No graphical session: WAYLAND_DISPLAY and DISPLAY are unset.\n");
     }
     if let Some(c) = cause {
         s.push_str(&format!("Technical detail: {c}\n"));

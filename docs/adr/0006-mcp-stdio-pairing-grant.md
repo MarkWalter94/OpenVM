@@ -44,3 +44,5 @@ The pairing credential is delivered to the agent client through `%LOCALAPPDATA%\
 ## References
 
 Roadmap, sections 3, 4, 6.1, 7.1, 7.3, 7.4, 9, 10 (F4, F5).
+
+**Amended by ADR-0040 (2026-12-04):** the local approval no longer uses the verification code (one-click Allow in the app), the app remembers agent access across restarts (the supervisor still starts with it off) and keeps the pairing file up to date while access is on.

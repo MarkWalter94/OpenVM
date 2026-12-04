@@ -65,9 +65,10 @@ png = "=0.18.1"
 rfd = { version = "=0.15.4", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-# OLE copy drag of a prepared Outbox file. Reuse MIT/Apache-2.0 Windows
-# bindings already in the lockfile; no GTK/third-party drag dependency.
-windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell"] }
+# OLE copy drag of a prepared Outbox file, and the notification area icon
+# (Shell_NotifyIconW, item 17). Reuse MIT/Apache-2.0 Windows bindings already
+# in the lockfile; no GTK/third-party drag or tray dependency.
+windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 windows-core = "=0.62.2"
 
 [dev-dependencies]

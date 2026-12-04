@@ -43,7 +43,7 @@ fn delete_names_the_vm_and_waits_for_the_outcome() {
     more(&mut h, "old-lab", "Delete…");
     assert!(h.state().dialog_open());
     h.get_by_label("Delete “old-lab”?");
-    h.get_by_label_contains("its virtual disk and its run files are removed permanently");
+    h.get_by_label_contains("Its disk and files are removed.");
     // Keyboard focus on Cancel; Esc closes without effect.
     assert!(
         h.get_by_role_and_label(Role::Button, "Cancel")
@@ -65,7 +65,7 @@ fn delete_names_the_vm_and_waits_for_the_outcome() {
             revision: 3
         }]
     );
-    h.get_by_label("Waiting for the supervisor…");
+    h.get_by_label("Working…");
     assert!(!enabled(&h, "Delete VM"));
     // Failure (supervisor without the operation): stated, dialog open.
     hs.update(|s| {
@@ -133,9 +133,8 @@ fn vcpu_halt_notice_offers_reset_and_force_stop() {
     let (mut h, hs) = harness(connected(vec![v]));
     h.run_steps(4);
     h.get_by_label(
-        "Stopped on a virtual CPU error: the guest hit an unrecoverable error again after 3 \
-         automatic restarts. Keyboard and mouse cannot reach it. Reset it, or force stop it and \
-         start it again.",
+        "Stopped on a virtual CPU error again after 3 automatic restarts. Input cannot reach it. \
+         Reset or force stop it.",
     );
     h.get_by_label("vCPU error");
     h.get_by_role_and_label(Role::Button, "Reset vista").click();
@@ -183,7 +182,7 @@ fn stale_confirmation_is_refused() {
         s.vms[0].run_id = Some(common::run_id(1));
     });
     h.run_steps(4);
-    h.get_by_label("The VM state changed: the action is no longer possible.");
+    h.get_by_label("The VM state changed: action no longer possible.");
     h.get_by_role_and_label(Role::Button, "Delete VM").click();
     h.run_steps(4);
     assert!(hs.actions().is_empty());
@@ -199,7 +198,7 @@ fn force_stop_of_a_restarted_vm_is_refused() {
     h.get_by_label("Force stop “busy”?");
     hs.update(|s| s.vms[0].run_id = Some(common::run_id(9)));
     h.run_steps(4);
-    h.get_by_label("The VM state changed: the action is no longer possible.");
+    h.get_by_label("The VM state changed: action no longer possible.");
     h.get_by_role_and_label(Role::Button, "Force stop").click();
     h.run_steps(4);
     assert!(hs.actions().is_empty());

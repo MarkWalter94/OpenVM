@@ -581,22 +581,24 @@ impl Transfers {
                                         }) {
                                             Ok(c) => {
                                                 self.clipboard = Some(c);
-                                                "Guest image copied to the host clipboard".into()
+                                                "Image copied to the host clipboard".into()
                                             }
-                                            Err(_) => "Host image clipboard is unavailable".into(),
+                                            Err(_) => "Host clipboard unavailable".into(),
                                         }
                                     }
                                     Err(e) => e,
                                 }
                             } else {
-                                "Clipboard image transfer cancelled".into()
+                                "Image transfer cancelled".into()
                             },
                         );
                     }
                     Ok(Completed::Prepared(prepared)) => {
                         if permitted && !job.progress.cancel.load(Ordering::Relaxed) {
                             self.prepared = Some(prepared);
-                            self.message = Some("Ready to drag. Keep LightVM open until the target app finishes copying.".into());
+                            self.message = Some(
+                                "Ready to drag. Keep LightVM open until the copy ends.".into(),
+                            );
                         } else {
                             self.message = Some("File preparation cancelled".into());
                         }
@@ -605,9 +607,7 @@ impl Transfers {
                         self.message = Some(if job.image {
                             error
                         } else {
-                            format!(
-                                "{error}. Check the destination before retrying; completed files are kept."
-                            )
+                            format!("{error}. Finished files are kept.")
                         });
                     }
                 }
@@ -615,7 +615,7 @@ impl Transfers {
                 None
             }
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.message = Some("File transfer worker stopped".into());
+                self.message = Some("Transfer stopped".into());
                 self.job = None;
                 None
             }
@@ -638,51 +638,114 @@ impl Transfers {
         if !enabled && !self.busy() && !(self.image_result && self.message.is_some()) {
             return;
         }
-        egui::CollapsingHeader::new(if self.image_result { "Clipboard image transfer" } else { "Files · Guest Inbox / Outbox" }).default_open(true).show(ui, |ui| {
+        egui::CollapsingHeader::new(if self.image_result {
+            "Clipboard image transfer"
+        } else {
+            "Files · Inbox / Outbox"
+        })
+        .default_open(true)
+        .show(ui, |ui| {
             if enabled {
-            ui.label("Send files to the guest Inbox. Put guest files in Outbox to receive them here. Up to 4 GiB per file; existing files are kept.");
-            let busy = self.busy();
-            ui.add_enabled_ui(enabled && !busy && !tools_busy, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(self.pick.is_some(), egui::Button::new("Send file…")).clicked()
-                        && let Some(source) = self.pick.as_mut().and_then(|pick| pick("Send file to guest Inbox"))
-                        && let Some(target) = target { self.start(target, Operation::Upload(vec![source]), ui.ctx().clone()); }
-                    if ui.button("Refresh Outbox").clicked() && let Some(target) = target { self.start(target, Operation::List, ui.ctx().clone()); }
-                });
-                if self.listed == target {
-                    if self.outbox.iter().all(|entry| entry.directory) {
-                        ui.label("No files in the Outbox root");
-                    }
-                    let mut receive = None;
-                    let mut prepare = None;
-                    egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
-                        for entry in &self.outbox {
-                            if !entry.directory {
-                                ui.horizontal(|ui| {
-                                    ui.label(format!("{} · {} bytes", entry.name, entry.size));
-                                    if ui.add_enabled(self.save.is_some() && entry.size <= MAX_BYTES, egui::Button::new("Receive…")).clicked() {
-                                        receive = Some(entry.clone());
-                                    }
-                                    if crate::file_drag::supported() && ui.add_enabled(self.prepared.is_none() && entry.size <= MAX_BYTES, egui::Button::new("Prepare drag…")).clicked() {
-                                        prepare = Some(entry.clone());
-                                    }
-                                });
-                            }
+                ui.label("Send to the guest Inbox, receive from its Outbox. Max 4 GiB per file.");
+                let busy = self.busy();
+                ui.add_enabled_ui(enabled && !busy && !tools_busy, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(self.pick.is_some(), egui::Button::new("Send file…"))
+                            .clicked()
+                            && let Some(source) = self
+                                .pick
+                                .as_mut()
+                                .and_then(|pick| pick("Send file to guest Inbox"))
+                            && let Some(target) = target
+                        {
+                            self.start(target, Operation::Upload(vec![source]), ui.ctx().clone());
+                        }
+                        if ui.button("Refresh Outbox").clicked()
+                            && let Some(target) = target
+                        {
+                            self.start(target, Operation::List, ui.ctx().clone());
                         }
                     });
-                    if let Some(entry) = receive
-                        && let Some(destination) = self.save.as_mut().and_then(|save| save(&entry.name))
-                        && let Some(target) = target { self.start(target, Operation::Download(entry, destination), ui.ctx().clone()); }
-                    if let Some(entry) = prepare && let Some(target) = target { self.start(target, Operation::Prepare(entry), ui.ctx().clone()); }
+                    if self.listed == target {
+                        if self.outbox.iter().all(|entry| entry.directory) {
+                            ui.label("Outbox is empty");
+                        }
+                        let mut receive = None;
+                        let mut prepare = None;
+                        egui::ScrollArea::vertical()
+                            .max_height(110.0)
+                            .show(ui, |ui| {
+                                for entry in &self.outbox {
+                                    if !entry.directory {
+                                        ui.horizontal(|ui| {
+                                            ui.label(format!(
+                                                "{} · {} bytes",
+                                                entry.name, entry.size
+                                            ));
+                                            if ui
+                                                .add_enabled(
+                                                    self.save.is_some() && entry.size <= MAX_BYTES,
+                                                    egui::Button::new("Receive…"),
+                                                )
+                                                .clicked()
+                                            {
+                                                receive = Some(entry.clone());
+                                            }
+                                            if crate::file_drag::supported()
+                                                && ui
+                                                    .add_enabled(
+                                                        self.prepared.is_none()
+                                                            && entry.size <= MAX_BYTES,
+                                                        egui::Button::new("Drag out…"),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                prepare = Some(entry.clone());
+                                            }
+                                        });
+                                    }
+                                }
+                            });
+                        if let Some(entry) = receive
+                            && let Some(destination) =
+                                self.save.as_mut().and_then(|save| save(&entry.name))
+                            && let Some(target) = target
+                        {
+                            self.start(
+                                target,
+                                Operation::Download(entry, destination),
+                                ui.ctx().clone(),
+                            );
+                        }
+                        if let Some(entry) = prepare
+                            && let Some(target) = target
+                        {
+                            self.start(target, Operation::Prepare(entry), ui.ctx().clone());
+                        }
+                    }
+                });
+                if let Some(prepared) = &self.prepared {
+                    if Some(prepared.target) == target && enabled && !self.busy() {
+                        let response = ui.add(
+                            egui::Label::new(format!(
+                                "Drag {} to a host folder",
+                                prepared
+                                    .path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                            ))
+                            .sense(egui::Sense::drag()),
+                        );
+                        if response.drag_started() {
+                            self.drag = Some(prepared.path.clone());
+                        }
+                    }
+                    if ui.button("Discard copy").clicked() {
+                        self.prepared = None;
+                    }
                 }
-            });
-            if let Some(prepared) = &self.prepared {
-                if Some(prepared.target) == target && enabled && !self.busy() {
-                    let response = ui.add(egui::Label::new(format!("Drag {} to a host folder", prepared.path.file_name().unwrap_or_default().to_string_lossy())).sense(egui::Sense::drag()));
-                    if response.drag_started() { self.drag = Some(prepared.path.clone()); }
-                }
-                if ui.button("Clear prepared copy").clicked() { self.prepared = None; }
-            }
             }
             if let Some(job) = &self.job {
                 if let Some(vm) = state.and_then(|s| s.vm(job.target.0)) {
@@ -690,10 +753,21 @@ impl Transfers {
                 }
                 let bytes = job.progress.bytes.load(Ordering::Relaxed);
                 let total = job.progress.total.load(Ordering::Relaxed);
-                ui.add(egui::ProgressBar::new(if total == 0 { 0.0 } else { bytes as f32 / total as f32 }).text(format!("{bytes} / {total} bytes · checking or transferring")));
-                if ui.button("Cancel transfer").clicked() { job.progress.cancel.store(true, Ordering::Relaxed); }
+                ui.add(
+                    egui::ProgressBar::new(if total == 0 {
+                        0.0
+                    } else {
+                        bytes as f32 / total as f32
+                    })
+                    .text(format!("{bytes} / {total} bytes")),
+                );
+                if ui.button("Cancel transfer").clicked() {
+                    job.progress.cancel.store(true, Ordering::Relaxed);
+                }
             }
-            if let Some(message) = &self.message { ui.label(message); }
+            if let Some(message) = &self.message {
+                ui.label(message);
+            }
         });
     }
 

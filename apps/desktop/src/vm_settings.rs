@@ -185,7 +185,7 @@ fn group_caption(ui: &mut egui::Ui, text: &str) {
 /// longer in the registry.
 pub fn media_name(media: &MediaState, id: MediaId) -> String {
     media.records.iter().find(|m| m.id == id).map_or_else(
-        || "medium no longer in the registry".to_owned(),
+        || "medium no longer available".to_owned(),
         |m| {
             format!(
                 "{} ({})",
@@ -241,7 +241,7 @@ fn media_row(
 /// Text of a network mode in the menu.
 pub fn network_mode_text(m: NetworkProfile) -> &'static str {
     match m {
-        NetworkProfile::Offline => "Offline (no network adapter)",
+        NetworkProfile::Offline => "Offline",
         NetworkProfile::Nat => "NAT (manual use only)",
         NetworkProfile::Endpoints => "Endpoint allowlist",
         NetworkProfile::FilteredInternet => "Filtered Internet (experimental)",
@@ -281,48 +281,41 @@ fn network_ui(
     group_caption(ui, "Network");
     ports.resize(c.endpoints.len(), String::new());
     aliases.resize(c.endpoints.len(), String::new());
-    theme::row(
-        ui,
-        "Mode",
-        Some(
-            "Agent sessions never use NAT: they get the endpoints granted to them, or no network.",
-        ),
-        |ui| {
-            let r = egui::ComboBox::from_id_salt("lightvm_network_mode")
-                .selected_text(network_mode_text(c.network))
-                .show_ui(ui, |ui| {
-                    for m in [
-                        NetworkProfile::Offline,
-                        NetworkProfile::Nat,
-                        NetworkProfile::Endpoints,
-                        NetworkProfile::FilteredInternet,
-                    ] {
-                        ui.selectable_value(&mut c.network, m, network_mode_text(m));
-                    }
-                });
-            theme::accessible_name(&r.response, WidgetType::ComboBox, "Network mode");
-        },
-    );
+    theme::row(ui, "Mode", Some("Agent sessions never use NAT."), |ui| {
+        let r = egui::ComboBox::from_id_salt("lightvm_network_mode")
+            .selected_text(network_mode_text(c.network))
+            .show_ui(ui, |ui| {
+                for m in [
+                    NetworkProfile::Offline,
+                    NetworkProfile::Nat,
+                    NetworkProfile::Endpoints,
+                    NetworkProfile::FilteredInternet,
+                ] {
+                    ui.selectable_value(&mut c.network, m, network_mode_text(m));
+                }
+            });
+        theme::accessible_name(&r.response, WidgetType::ComboBox, "Network mode");
+    });
     match c.network {
         NetworkProfile::Offline => {}
         NetworkProfile::Nat => {
             theme::notice(
                 ui,
-                "NAT: the guest reaches this computer, the local network and the Internet, like VMware NAT. While an agent session uses the VM it starts with the session's endpoints or without network, and a session cannot start while the VM runs with NAT.",
+                "The guest reaches this computer, the local network and the Internet. Agent sessions cannot start while the VM runs with NAT.",
                 Tone::Warning,
             );
         }
         NetworkProfile::FilteredInternet => {
             theme::notice(
                 ui,
-                "Filtered Internet: TCP 80 or 443 to the public IPv4 addresses resolved from the names below. This computer, LAN, non-default host routes, IPv6 and UDP are blocked. Shared addresses may serve other websites too; this filter does not check which website is requested over an allowed connection. Requires Windows. An allowed destination can receive guest data. Experimental: VPN and browser qualification is pending.",
+                "Only TCP 80/443 to the sites below; everything else is blocked. Those servers can receive guest data. Windows only.",
                 Tone::Warning,
             );
         }
         NetworkProfile::Endpoints => {
             theme::notice(
                 ui,
-                "Endpoint allowlist: the guest reaches only the endpoints below (TCP only), by name or by virtual address; nothing else on this computer, the local network or the Internet. Every endpoint receives whatever the guest sends to it.",
+                "The guest reaches only the endpoints below (TCP). They receive whatever it sends.",
                 Tone::Accent,
             );
         }
@@ -381,12 +374,10 @@ fn network_ui(
                 let a = ui
                     .add(
                         egui::TextEdit::singleline(&mut aliases[i])
-                            .hint_text("also as, e.g. PC-NAME")
+                            .hint_text("aliases, e.g. PC-NAME")
                             .desired_width(130.0),
                     )
-                    .on_hover_text(
-                        "Other names the guest may use for this endpoint (for example the host computer's name or a SQL alias), separated by commas; at most 8. They resolve to the same endpoint only.",
-                    );
+                    .on_hover_text("Other names for this endpoint, comma-separated (max 8).");
                 theme::accessible_name(
                     &a,
                     WidgetType::TextEdit,
@@ -439,11 +430,9 @@ fn network_ui(
     }
     ui.add(
         egui::Label::new(
-            egui::RichText::new(
-                "Only TCP is carried. SQL Server must listen on a fixed TCP port: a named instance found through the SQL Browser (UDP 1434) is not reachable.",
-            )
-            .small()
-            .color(p.text_weak),
+            egui::RichText::new("TCP only: SQL Server needs a fixed port (no SQL Browser).")
+                .small()
+                .color(p.text_weak),
         )
         .wrap(),
     );
@@ -487,7 +476,7 @@ pub fn vm_settings_ui(
                     |v| format!("{v} vCPU"),
                 )
             });
-            theme::row(ui, "Memory (RAM)", None, |ui| {
+            theme::row(ui, "Memory", None, |ui| {
                 slider(
                     ui,
                     "Memory",
@@ -520,7 +509,7 @@ pub fn vm_settings_ui(
                 );
                 if let Some(k) = h.cores_per_socket.filter(|k| *k > 1) {
                     text.push_str(&format!(
-                        " · {k} cores per socket (the vCPUs stay a multiple of {k})"
+                        " · {k} cores per socket (vCPUs in multiples of {k})"
                     ));
                 }
                 ui.add(egui::Label::new(egui::RichText::new(text).color(p.text_weak)).wrap());
@@ -537,7 +526,7 @@ pub fn vm_settings_ui(
             media_row(
                 ui,
                 "Installation media",
-                "Boots first while attached: remove it once the system is installed.",
+                "Boots first: remove it after installing.",
                 &mut c.install_media,
                 MediaKind::InstallIso,
                 media,
@@ -545,7 +534,7 @@ pub fn vm_settings_ui(
             media_row(
                 ui,
                 "Data media",
-                "Read-only ISO visible to the guest.",
+                "Read-only ISO for the guest.",
                 &mut c.data_media,
                 MediaKind::DataIso,
                 media,
@@ -555,33 +544,28 @@ pub fn vm_settings_ui(
             theme::divider(ui);
             tools_ui(ui, &mut c.tools);
             theme::divider(ui);
-            group_caption(ui, "Execution limits, enforced by the supervisor");
+            group_caption(ui, "Limits");
             let l = &mut c.limits;
-            theme::row(
-                ui,
-                "Maximum CPU",
-                Some("Percentage of the vCPU time."),
-                |ui| {
-                    slider(
-                        ui,
-                        "Maximum CPU",
-                        &mut l.cpu_max_percent,
-                        MIN_CPU_MAX_PERCENT..=100,
-                        |s| s.step_by(5.0),
-                        |v| {
-                            if v >= 100 {
-                                "no cap (100 %)".into()
-                            } else {
-                                format!("{v} %")
-                            }
-                        },
-                    )
-                },
-            );
+            theme::row(ui, "Maximum CPU", Some("Share of vCPU time."), |ui| {
+                slider(
+                    ui,
+                    "Maximum CPU",
+                    &mut l.cpu_max_percent,
+                    MIN_CPU_MAX_PERCENT..=100,
+                    |s| s.step_by(5.0),
+                    |v| {
+                        if v >= 100 {
+                            "no cap (100 %)".into()
+                        } else {
+                            format!("{v} %")
+                        }
+                    },
+                )
+            });
             theme::row(
                 ui,
                 "Memory margin",
-                Some("Memory granted to the process beyond the guest RAM."),
+                Some("Extra memory for the VM process."),
                 |ui| {
                     let r = egui::ComboBox::from_id_salt("lightvm_memory_margin")
                         .selected_text(format!("{} MiB", l.memory_margin_mib))
@@ -604,7 +588,7 @@ pub fn vm_settings_ui(
             theme::row(
                 ui,
                 "Storage budget",
-                Some("Maximum space taken by the VM files."),
+                Some("Max space for the VM files."),
                 |ui| {
                     let r = egui::ComboBox::from_id_salt("lightvm_storage_budget")
                         .selected_text(budget(l.storage_budget_gib))
@@ -649,37 +633,22 @@ pub fn vm_settings_ui(
 /// Explicit host integration; folders are selected by the user, never an agent.
 fn tools_ui(ui: &mut egui::Ui, tools: &mut lightvm_proto::ToolsConfig) {
     group_caption(ui, "LightVM Tools");
-    ui.checkbox(&mut tools.enabled, "Enable LightVM Tools for this VM");
-    ui.label("Install the guest component from the LIGHTVM_TOOLS CD. Agent access requires a separate session approval.");
+    ui.checkbox(&mut tools.enabled, "Enable LightVM Tools");
+    ui.label("Install them in the guest from the LIGHTVM_TOOLS CD.");
     ui.add_enabled_ui(tools.enabled, |ui| {
-        ui.checkbox(
-            &mut tools.guest_exec,
-            "Allow commands in the guest user session",
-        );
-        ui.checkbox(&mut tools.clipboard, "Allow clipboard text and images");
-        ui.checkbox(
-            &mut tools.files_transfer,
-            "Allow transfers to guest inbox and from guest outbox",
-        );
-        ui.checkbox(
-            &mut tools.ui_inspect,
-            "Allow inspection of guest application controls",
-        );
+        ui.checkbox(&mut tools.guest_exec, "Allow guest commands");
+        ui.checkbox(&mut tools.clipboard, "Allow clipboard");
+        ui.checkbox(&mut tools.files_transfer, "Allow file transfers");
+        ui.checkbox(&mut tools.ui_inspect, "Allow reading guest app controls");
         ui.add_enabled(
             tools.ui_inspect,
-            egui::Checkbox::new(
-                &mut tools.ui_act,
-                "Allow actions on guest application controls",
-            ),
+            egui::Checkbox::new(&mut tools.ui_act, "Allow using guest app controls"),
         );
         if !tools.ui_inspect {
             tools.ui_act = false;
         }
-        ui.checkbox(
-            &mut tools.clock_sync,
-            "Keep the guest clock on the host time (turn off to test a guest date of its own)",
-        );
-        ui.label("Shared host folders (read-only unless Write is ticked)");
+        ui.checkbox(&mut tools.clock_sync, "Sync guest clock with host");
+        ui.label("Shared folders (read-only unless Write)");
         let mut remove = None;
         for (i, share) in tools.shares.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
@@ -703,7 +672,7 @@ fn tools_ui(ui: &mut egui::Ui, tools: &mut lightvm_proto::ToolsConfig) {
         if tools.shares.len() < 32
             && ui.button("Add shared folder…").clicked()
             && let Some(mut picker) = crate::native_folder_picker()
-            && let Some(folder) = picker("Choose a host folder to share with this VM")
+            && let Some(folder) = picker("Choose a folder to share")
         {
             let name = (1..=1000)
                 .map(|n| format!("Share{n}"))

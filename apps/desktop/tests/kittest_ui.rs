@@ -145,7 +145,7 @@ fn settings_saves_policy_and_rendering() {
     );
     h.get_by_label("Orderly shutdown, then termination").click();
     h.run();
-    h.get_by_label("wgpu (DX12/Vulkan) first: uses more memory")
+    h.get_by_label("wgpu (DX12/Vulkan) first: more memory")
         .click();
     h.run();
     let expected = UiSettings {

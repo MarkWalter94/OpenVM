@@ -150,7 +150,7 @@ fn keep(h: &mut Harness<'_, LightVmApp>) {
     assert!(!h.state().dialog_open());
 }
 
-const INDICATOR: &str = "Unattended agent access active on lab until 2026-10-18 08:12 UTC";
+const INDICATOR: &str = "Unattended access on lab until 2026-10-18 08:12 UTC";
 const STANDING_STOP: &str = "Emergency Stop: stop all VMs and revoke the unattended access";
 
 #[test]
@@ -159,10 +159,7 @@ fn creation_form_offers_every_capability_and_creates_only_after_the_summary() {
     let mut h = harness(a);
     // No grant: no notice, no indicator.
     assert!(!h.state().dialog_open());
-    assert!(
-        h.query_by_label_contains("Unattended agent access")
-            .is_none()
-    );
+    assert!(h.query_by_label_contains("Unattended access on").is_none());
     goto(&mut h, Section::Agents);
     h.get_by_label("No unattended access.");
     click(&mut h, "Create unattended access");
@@ -227,9 +224,9 @@ fn creation_form_offers_every_capability_and_creates_only_after_the_summary() {
     assert_eq!(common::text_fields(&h), 1, "only the expected client name");
 
     tap(&mut h, "7 days");
-    tap(&mut h, "Read LightVM events and QEMU logs");
-    tap(&mut h, "Create a baseline with the VM off");
-    tap(&mut h, "Execute commands in the guest user session");
+    tap(&mut h, "Read logs");
+    tap(&mut h, "Create baselines (VM off)");
+    tap(&mut h, "Run commands in the guest");
     tap(&mut h, "Shared folder: src");
     tap(&mut h, "Large");
     tap(&mut h, "5 s");
@@ -253,20 +250,19 @@ fn creation_form_offers_every_capability_and_creates_only_after_the_summary() {
 
     // Summary: what changes, then the confirmation.
     click(&mut h, "Review the unattended access");
-    h.get_by_label("What changes compared with a session you approve");
+    h.get_by_label("Before you create it");
     for c in STANDING_CHANGES {
         h.get_by_label(c);
     }
-    h.get_by_label_contains("No approval click per session");
-    h.get_by_label_contains("Survives LightVM restarts");
-    h.get_by_label_contains("The VM stays running between sessions and without an agent");
-    h.get_by_label_contains("suspended when the VM's settings change");
-    h.get_by_label("2026-10-18 09:12 UTC (about 7 days)");
+    h.get_by_label_contains("Sessions start without asking you");
+    h.get_by_label_contains("across LightVM restarts");
+    h.get_by_label_contains("The VM keeps running between sessions");
+    h.get_by_label("2026-10-18 09:12 UTC (7 days)");
     h.get_by_label("Only \u{201c}claude-code\u{201d}");
     let create = "Create the unattended access";
     assert!(!enabled(&h, create), "not before the confirmation");
     let consent =
-        "I understand: sessions on lab are approved without asking me until 2026-10-18 09:12 UTC";
+        "I understand: sessions on lab start without asking me until 2026-10-18 09:12 UTC";
     assert!(!checked(&h, consent));
     tap(&mut h, consent);
     h.run_steps(2);
@@ -299,7 +295,7 @@ fn creation_form_offers_every_capability_and_creates_only_after_the_summary() {
         actions(&hs),
         [ServiceCommand::CreateStandingGrant(Box::new(expected))]
     );
-    h.get_by_label("Waiting for the supervisor\u{2026}");
+    h.get_by_label("Working\u{2026}");
     assert!(!enabled(&h, create));
 
     // Refused (another grant live): the reason, the form stays.
@@ -313,7 +309,7 @@ fn creation_form_offers_every_capability_and_creates_only_after_the_summary() {
         });
     });
     h.run_steps(4);
-    h.get_by_label("Another unattended access is active: only one at a time. Revoke it first.");
+    h.get_by_label("Another unattended access is active. Revoke it first.");
 
     // Created: the form closes, the live grant is shown with the indicator.
     hs.update(|s| {
@@ -325,10 +321,7 @@ fn creation_form_offers_every_capability_and_creates_only_after_the_summary() {
         s.agents.standing.file = Some(StandingFile::Ready("pairing.json".into()));
     });
     h.run_steps(4);
-    assert!(
-        h.query_by_label("What changes compared with a session you approve")
-            .is_none()
-    );
+    assert!(h.query_by_label("Before you create it").is_none());
     h.get_by_label(INDICATOR);
     // Created in this run: no notice.
     assert!(!h.state().dialog_open());
@@ -358,11 +351,11 @@ fn ordinary_approval_form_offers_snapshot_restore_and_logs() {
     let (a, hs) = app(s);
     let mut h = harness(a);
     goto(&mut h, Section::Agents);
-    click(&mut h, "Review the request of claude-desktop");
+    click(&mut h, "Customize…");
     for text in [
-        "Create a baseline with the VM off",
-        "Restore a baseline with the VM off (discards the changes made since)",
-        "Read LightVM events and QEMU logs",
+        "Create baselines (VM off)",
+        "Restore baselines (VM off)",
+        "Read logs",
     ] {
         assert!(!checked(&h, text), "{text}");
     }
@@ -371,13 +364,9 @@ fn ordinary_approval_form_offers_snapshot_restore_and_logs() {
         3,
         "stop, reset and restore marked"
     );
-    tap(&mut h, "Create a baseline with the VM off");
-    tap(
-        &mut h,
-        "Restore a baseline with the VM off (discards the changes made since)",
-    );
-    tap(&mut h, "Read LightVM events and QEMU logs");
-    tap(&mut h, "The agent shows the code 482-913");
+    tap(&mut h, "Create baselines (VM off)");
+    tap(&mut h, "Restore baselines (VM off)");
+    tap(&mut h, "Read logs");
     h.run_steps(4);
     click(&mut h, "Approve the session of claude-desktop");
     let approvals: Vec<_> = actions(&hs)
@@ -402,19 +391,16 @@ fn notice_at_start_must_be_acknowledged() {
     let (a, hs) = app(with_grant(StandingGrantState::Active));
     let mut h = harness(a);
     assert!(h.state().dialog_open());
-    h.get_by_label("Unattended agent access is active");
+    h.get_by_label("Unattended access is on");
     h.get_by_label_contains("An agent can use lab without asking you until 2026-10-18 08:12 UTC");
-    h.get_by_label_contains("Sessions approved so far: 4.");
+    h.get_by_label_contains("Sessions so far: 4.");
     // Esc does not dismiss it.
     h.key_press(egui::Key::Escape);
     h.run_steps(4);
     assert!(h.state().dialog_open());
     keep(&mut h);
     h.run_steps(4);
-    assert!(
-        h.query_by_label("Unattended agent access is active")
-            .is_none()
-    );
+    assert!(h.query_by_label("Unattended access is on").is_none());
     assert!(actions(&hs).is_empty());
 
     // Revoke from the notice: the confirmation first.
@@ -445,7 +431,7 @@ fn no_notice_before_the_grant_is_read() {
     });
     h.run_steps(4);
     assert!(h.state().dialog_open());
-    h.get_by_label("Unattended agent access is active");
+    h.get_by_label("Unattended access is on");
 }
 
 #[test]
@@ -472,7 +458,7 @@ fn indicator_on_every_page_with_revoke_and_emergency_stop() {
         button(&h, "Emergency Stop: stop all VMs and agent sessions");
     }
     goto(&mut h, Section::Agents);
-    h.get_by_label("Approved automatically");
+    h.get_by_label("Auto-approved");
 
     click(&mut h, STANDING_STOP);
     assert_eq!(actions(&hs), [ServiceCommand::EmergencyStop]);
@@ -490,7 +476,7 @@ fn indicator_on_every_page_with_revoke_and_emergency_stop() {
         actions(&hs),
         [ServiceCommand::RevokeStandingGrant(grant_id(1))]
     );
-    h.get_by_label("Waiting for the supervisor…");
+    h.get_by_label("Working…");
     // Revoked: the dialog closes, the indicator goes.
     hs.update(|s| {
         let g = s.agents.standing.grant.take().unwrap();
@@ -510,7 +496,7 @@ fn indicator_on_every_page_with_revoke_and_emergency_stop() {
     assert!(!h.state().dialog_open());
     assert!(h.query_by_label(INDICATOR).is_none());
     h.get_by_label("No unattended access.");
-    h.get_by_label("The last unattended access, on lab, was revoked on 2026-10-11 09:12 UTC.");
+    h.get_by_label("Previous access on lab: revoked 2026-10-11 09:12 UTC.");
     assert!(enabled(&h, "Create unattended access"));
 }
 
@@ -521,18 +507,18 @@ fn agents_page_shows_the_live_grant() {
     keep(&mut h);
     goto(&mut h, Section::Agents);
     h.get_by_label("Active");
-    h.get_by_label("Only \u{201c}claude-code\u{201d} (name declared by the client)");
+    h.get_by_label("Only \u{201c}claude-code\u{201d}");
     h.get_by_label("2026-10-18 08:12 UTC \u{b7} 6 d 23 h left");
     h.get_by_label("4");
-    h.get_by_label("Last session approved on 2026-10-11 09:02 UTC");
-    h.get_by_label_contains("See the VM in its list");
-    h.get_by_label("No network: the VM runs offline in its sessions.");
+    h.get_by_label("2026-10-11 09:02 UTC");
+    h.get_by_label_contains("See the VM in the list");
+    h.get_by_label("No network.");
     assert!(h.query_by_label("Create unattended access").is_none());
     assert!(h.query_by_label("Confirm the unattended access").is_none());
     assert!(enabled(&h, "Revoke the unattended access"));
-    // Ordinary pairing would replace its file: not available.
-    assert!(!enabled(&h, "Pair a client"));
-    h.get_by_label_contains("the unattended access below works whether it is on or off");
+    // Its pairing file is never replaced by the ordinary one.
+    h.get_by_label("Used by unattended access.");
+    h.get_by_label("Unattended access works even when this is off.");
 }
 
 #[test]
@@ -541,11 +527,11 @@ fn suspended_grant_explains_why_and_is_confirmed_again() {
     let mut h = harness(a);
     keep(&mut h);
     h.get_by_label(
-        "Unattended agent access suspended on lab (VM configuration changed) until 2026-10-18 08:12 UTC",
+        "Unattended access suspended on lab (VM settings changed) until 2026-10-18 08:12 UTC",
     );
     goto(&mut h, Section::Agents);
     h.get_by_label("Suspended");
-    h.get_by_label_contains("VM configuration changed \u{2014} Confirm");
+    h.get_by_label("VM settings changed: requests are denied until you confirm.");
     click(&mut h, "Confirm the unattended access");
     assert_eq!(
         actions(&hs),
@@ -575,14 +561,12 @@ fn missing_pairing_file_makes_the_grant_unusable() {
     s.agents.standing.file = Some(StandingFile::Unusable("pairing file not found".into()));
     let (a, _hs) = app(s);
     let mut h = harness(a);
-    h.get_by_label_contains("Its pairing file is missing or unusable (pairing file not found)");
+    h.get_by_label_contains("The agent cannot connect (pairing file not found).");
     keep(&mut h);
-    h.get_by_label(&format!(
-        "{INDICATOR} \u{b7} pairing file missing: the agent cannot connect"
-    ));
+    h.get_by_label(&format!("{INDICATOR} \u{b7} the agent cannot connect"));
     goto(&mut h, Section::Agents);
     h.get_by_label(
-        "The pairing file of the unattended access is missing or unusable (pairing file not found): the agent cannot connect. Revoke it and create it again.",
+        "The agent cannot connect (pairing file not found). Revoke and create it again.",
     );
 }
 
@@ -601,5 +585,22 @@ fn settings_security_states_the_unattended_access() {
     h.get_by_label_contains(
         "On lab until 2026-10-18 08:12 UTC: its agent's sessions are approved without asking you.",
     );
-    h.get_by_label_contains("AI Workspace page, Unattended access");
+}
+
+/// ADR-0040: the app keeps the ordinary pairing file up to date only while
+/// no unattended access is live, since the grant's credential is in the
+/// same file.
+#[test]
+fn no_automatic_pairing_while_the_grant_is_live() {
+    let mut s = with_grant(StandingGrantState::Active);
+    s.agents.access = Some(true);
+    let (a, hs) = app(s);
+    let mut h = harness(a);
+    keep(&mut h);
+    h.run_steps(4);
+    assert_eq!(hs.pairings(), 0);
+    // Revoked: the ordinary pairing file is written.
+    hs.update(|s| s.agents.standing.grant = None);
+    h.run_steps(4);
+    assert_eq!(hs.pairings(), 1);
 }

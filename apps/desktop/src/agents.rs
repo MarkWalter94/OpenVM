@@ -5,12 +5,15 @@
 //!   agent did so far as recorded by the supervisor, its latest screenshot
 //!   only when the user asks for it), then the requests, the access switch
 //!   and the session history ([`crate::reports`]).
-//! - Agent access switch (off at every supervisor start), with what turning
-//!   it on allows, and "Pair a client…" (pairing file, [`crate::pairing`]).
+//! - Agent access switch (off at every supervisor start, turned on again by
+//!   the app when the user left it on, ADR-0040), with what turning it on
+//!   allows, and the state of the pairing file the app keeps up to date
+//!   while it is on ([`crate::pairing`]).
 //! - Pending session requests: client name and purpose as plain text, what
-//!   the agent asks for, the **verification code** shown large; approval
-//!   form choosing exactly one VM, capabilities with plain explanations
-//!   (the ones that can lose work marked), duration, limits, lease, input
+//!   the agent asks for; [`quick_approval_ui`], the one-click Allow / Deny
+//!   dialog shown on any page; the full approval form ("Customize…")
+//!   choosing exactly one VM, capabilities with plain explanations (the
+//!   ones that can lose work marked), duration, limits, lease, input
 //!   handover; denial.
 //! - Sessions: VM, client, state, time left, limits used, input owner;
 //!   pause/resume, input control, revocation (confirmed by the app), detail
@@ -52,70 +55,41 @@ use crate::theme::{self, Tone};
 pub const TITLE: &str = "AI Workspace";
 
 /// Description under the Agents title.
-pub const DESCRIPTION: &str =
-    "AI agents can control one VM at a time, only after you approve their request.";
+pub const DESCRIPTION: &str = "Agents use one VM at a time, only after you allow it.";
 
 /// What turning agent access on allows (shown next to the switch).
-pub const ACCESS_HELP: &str = "Off every time LightVM starts. When on, agent clients paired with this app can ask for a session; nothing is granted until you approve a request here, choosing one VM, what the agent may do and for how long. Turning it off denies waiting requests and revokes active sessions; the VMs keep running.";
+pub const ACCESS_HELP: &str = "Turning it off ends agent sessions. VMs keep running.";
+
+/// Margin before the expiry of the pairing file at which the app writes a
+/// new one (the credential is valid 10 minutes).
+pub const PAIRING_REFRESH_MS: i64 = 5 * 60 * 1000;
 
 /// Capabilities offered in the approval form and in the unattended access
 /// form: capability, plain explanation, the action can lose unsaved work
 /// in the guest. Network endpoints and the guest Tools capabilities follow
 /// the VM's settings ([`INTEGRATIONS`]).
 pub const OFFERED: [(Capability, &str, bool); 10] = [
-    (Capability::VmList, "See the VM in its list", false),
-    (Capability::VmStatus, "Read the VM's state", false),
-    (
-        Capability::VmScreenshot,
-        "See the screen (screenshots)",
-        false,
-    ),
-    (
-        Capability::VmInput,
-        "Type and use the mouse, only while it has keyboard and mouse control",
-        false,
-    ),
+    (Capability::VmList, "See the VM in the list", false),
+    (Capability::VmStatus, "See the VM state", false),
+    (Capability::VmScreenshot, "Take screenshots", false),
+    (Capability::VmInput, "Use keyboard and mouse", false),
     (Capability::VmStart, "Start the VM", false),
-    (Capability::VmStop, "Stop or force-stop the VM", true),
+    (Capability::VmStop, "Stop the VM", true),
     (Capability::VmReset, "Reset the VM", true),
-    (
-        Capability::VmSnapshot,
-        "Create a baseline with the VM off",
-        false,
-    ),
-    (
-        Capability::VmRestore,
-        "Restore a baseline with the VM off (discards the changes made since)",
-        true,
-    ),
-    (
-        Capability::VmLogs,
-        "Read LightVM events and QEMU logs",
-        false,
-    ),
+    (Capability::VmSnapshot, "Create baselines (VM off)", false),
+    (Capability::VmRestore, "Restore baselines (VM off)", true),
+    (Capability::VmLogs, "Read logs", false),
 ];
 
 /// Guest Tools capabilities, offered when the VM's settings allow them
 /// (shared folders are offered one by one): capability and plain
 /// explanation.
 pub const INTEGRATIONS: [(Capability, &str); 5] = [
-    (
-        Capability::GuestExec,
-        "Execute commands in the guest user session",
-    ),
-    (
-        Capability::Clipboard,
-        "Read and write guest clipboard text and images",
-    ),
-    (
-        Capability::FilesTransfer,
-        "Transfer guest inbox/outbox files",
-    ),
-    (Capability::UiInspect, "Inspect guest application controls"),
-    (
-        Capability::UiAct,
-        "Act on guest controls (requires input ownership)",
-    ),
+    (Capability::GuestExec, "Run commands in the guest"),
+    (Capability::Clipboard, "Use the guest clipboard"),
+    (Capability::FilesTransfer, "Transfer files"),
+    (Capability::UiInspect, "Read guest app controls"),
+    (Capability::UiAct, "Use guest app controls"),
 ];
 
 /// Plain explanation of a capability.
@@ -127,11 +101,9 @@ pub fn capability_text(c: Capability) -> &'static str {
         return t;
     }
     match c {
-        Capability::NetworkEndpoints => {
-            "Reach the network endpoints listed below from inside the guest"
-        }
-        Capability::ShareRead => "Read the shared folders listed",
-        Capability::ShareWrite => "Write the shared folders marked for writing",
+        Capability::NetworkEndpoints => "Reach the allowed network endpoints",
+        Capability::ShareRead => "Read shared folders",
+        Capability::ShareWrite => "Write shared folders",
         Capability::Usb => "Use USB devices",
         _ => c.as_str(),
     }
@@ -163,12 +135,11 @@ pub const STANDING_DURATIONS: [(u32, &str); 3] = [
 
 /// What an unattended access changes compared with a session approved by
 /// hand: shown before it is created.
-pub const STANDING_CHANGES: [&str; 5] = [
-    "No approval click per session: a request presented with this access's pairing credential is approved at once when it asks only for what is ticked here; any other request is denied, never queued for you.",
-    "Survives LightVM restarts: the access and its pairing file stay until they expire, at most 7 days.",
-    "The VM stays running between sessions and without an agent; it has no network except the granted endpoints.",
-    "Revoked by Revoke, by the Emergency Stop and by deleting the VM; suspended when the VM's settings change, until you confirm it again.",
-    "The pairing file can be read by any program running under your user account for the whole time.",
+pub const STANDING_CHANGES: [&str; 4] = [
+    "Sessions start without asking you, only for what is ticked.",
+    "It lasts across LightVM restarts, up to 7 days.",
+    "The VM keeps running between sessions.",
+    "Any program running as you could use this access.",
 ];
 
 /// Creation form of the unattended access (standing grant, ADR-0039).
@@ -352,10 +323,76 @@ pub struct ApproveForm {
     pub endpoints: BTreeSet<String>,
     /// Named Tools shares approved for this session.
     pub tools: lightvm_proto::ToolGrant,
-    /// The user confirmed that the agent shows the same code.
-    pub code_matches: bool,
     /// The approval was sent.
     pub sent: bool,
+}
+
+/// VM of a one-click approval: the single known VM the agent asked for,
+/// else the only VM of the catalog; `None` when the user must choose.
+pub fn quick_vm(req: &SessionRequestInfo, vms: &[VmSummary]) -> Option<VmId> {
+    let known = known_requested(req, vms);
+    if known.len() == 1 {
+        Some(known[0])
+    } else if vms.len() == 1 {
+        Some(vms[0].vm_id)
+    } else {
+        None
+    }
+}
+
+/// VMs offered in the one-click approval when [`quick_vm`] finds none: the
+/// known VMs the agent asked for, or every VM of the catalog.
+pub fn quick_vm_choices(req: &SessionRequestInfo, vms: &[VmSummary]) -> Vec<VmId> {
+    let known = known_requested(req, vms);
+    if known.len() > 1 {
+        known
+    } else {
+        vms.iter().map(|v| v.vm_id).collect()
+    }
+}
+
+fn known_requested(req: &SessionRequestInfo, vms: &[VmSummary]) -> Vec<VmId> {
+    req.requested_vms
+        .iter()
+        .copied()
+        .filter(|id| vms.iter().any(|v| v.vm_id == *id))
+        .collect()
+}
+
+/// The approval form of a one-click approval on `vm`: the defaults of
+/// [`ApproveForm::new`] (nothing that can lose work), keyboard and mouse
+/// handed over at once when the agent may type.
+pub fn quick_form(req: &SessionRequestInfo, vms: &[VmSummary], vm: Option<VmId>) -> ApproveForm {
+    let mut f = ApproveForm::new(req, vms);
+    f.vm = vm;
+    f.give_input = f.caps.contains(&Capability::VmInput);
+    f
+}
+
+/// What the agent asked for and a one-click approval does not grant
+/// (capabilities that can lose work, guest Tools, network endpoints), in
+/// plain words; empty when nothing is left out.
+pub fn not_granted_text(req: &SessionRequestInfo, f: &ApproveForm) -> String {
+    let mut parts: Vec<String> = req
+        .requested_capabilities
+        .iter()
+        .filter(|c| !f.caps.contains(c) && **c != Capability::NetworkEndpoints)
+        .map(|c| {
+            // "Reset the VM" → "reset the VM".
+            let t = capability_text(*c);
+            let mut chars = t.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_lowercase().chain(chars).collect()
+            })
+        })
+        .collect();
+    if !req.requested_endpoints.is_empty() {
+        parts.push(format!(
+            "network endpoints {}",
+            req.requested_endpoints.join(", ")
+        ));
+    }
+    parts.join("; ")
 }
 
 impl ApproveForm {
@@ -363,12 +400,7 @@ impl ApproveForm {
     /// one known VM; the capabilities it asked for that cannot lose work (or
     /// list, status and screenshots), never the ones that can.
     pub fn new(req: &SessionRequestInfo, vms: &[VmSummary]) -> Self {
-        let known: Vec<VmId> = req
-            .requested_vms
-            .iter()
-            .copied()
-            .filter(|id| vms.iter().any(|v| v.vm_id == *id))
-            .collect();
+        let known = known_requested(req, vms);
         let vm = (known.len() == 1).then(|| known[0]);
         let mut caps: BTreeSet<Capability> = req
             .requested_capabilities
@@ -396,7 +428,6 @@ impl ApproveForm {
             give_input: false,
             endpoints: BTreeSet::new(),
             tools: Default::default(),
-            code_matches: false,
             sent: false,
         }
     }
@@ -404,7 +435,7 @@ impl ApproveForm {
     /// The approval, once the form is complete.
     pub fn approval(&self) -> Option<SessionApproval> {
         let vm_id = self.vm?;
-        if self.caps.is_empty() || !self.code_matches {
+        if self.caps.is_empty() {
             return None;
         }
         // ADR-0033: `network.endpoints` exactly when endpoints are ticked.
@@ -435,8 +466,8 @@ impl ApproveForm {
 pub enum AgentAction {
     /// Agent access on or off.
     SetAccess(bool),
-    /// Open the "Pair a client" dialog.
-    Pair,
+    /// Show the one-click approval of a request again (after "Later").
+    QuickAllow(SessionRequestId),
     /// Open the approval form of a request.
     Review(SessionRequestId),
     /// Close the approval form.
@@ -605,11 +636,13 @@ fn state_pill(ui: &mut egui::Ui, s: &SessionInfo) {
     };
 }
 
+/// A button with its accessible `name` and an optional `hover` text (empty:
+/// none).
 fn button(ui: &mut egui::Ui, enabled: bool, b: egui::Button<'_>, name: &str, hover: &str) -> bool {
-    let r = ui
-        .add_enabled(enabled, b)
-        .on_hover_text(hover)
-        .on_disabled_hover_text(hover);
+    let mut r = ui.add_enabled(enabled, b);
+    if !hover.is_empty() {
+        r = r.on_hover_text(hover).on_disabled_hover_text(hover);
+    }
     theme::accessible_name(&r, WidgetType::Button, name);
     r.clicked()
 }
@@ -651,11 +684,7 @@ pub fn agents_ui(
         && let crate::service::ReportOp::Delete(_) = a.op
         && let RequestStatus::Done(_) = a.status
     {
-        theme::notice(
-            ui,
-            "Report deleted, with its stored screenshots.",
-            Tone::Positive,
-        );
+        theme::notice(ui, "Report deleted.", Tone::Positive);
         ui.add_space(10.0);
     }
 
@@ -663,11 +692,7 @@ pub fn agents_ui(
     let live: Vec<&SessionInfo> = st.live().collect();
     theme::card(ui, |ui| {
         if live.is_empty() {
-            crate::empty_state(
-                ui,
-                "No agent session is active.",
-                "One session at a time; it ends when its time runs out, when you revoke it or with the Emergency Stop.",
-            );
+            crate::empty_state(ui, "No agent session is active.", "One session at a time.");
             return;
         }
         for (i, s) in live.iter().enumerate() {
@@ -688,9 +713,9 @@ pub fn agents_ui(
                 ui,
                 "No session requests.",
                 if st.access == Some(true) {
-                    "A paired agent client asks for a session; it appears here with its verification code."
+                    "Agent requests appear here."
                 } else {
-                    "Turn agent access on to let paired clients ask for a session."
+                    "Turn on Agent access to get requests."
                 },
             );
             return;
@@ -729,9 +754,9 @@ pub fn control_error(op: AgentOp, f: &crate::service::Failure) -> String {
         AgentOp::Resume(_) => "The session was not resumed",
         AgentOp::Revoke(_) => "The session was not revoked",
         AgentOp::InputOwner(_, lightvm_proto::ipc::InputOwner::User) => {
-            "Keyboard and mouse control was not taken back"
+            "Control was not taken back"
         }
-        AgentOp::InputOwner(..) => "Keyboard and mouse were not handed to the agent",
+        AgentOp::InputOwner(..) => "Control was not given to the agent",
     };
     format!("{what}: {}", f.message)
 }
@@ -743,91 +768,52 @@ fn access_ui(ui: &mut egui::Ui, env: &AgentsEnv<'_>, choice: &mut Option<AgentAc
         let mut on = st.access == Some(true);
         let r = ui.add_enabled(
             env.active && st.access.is_some() && !pending,
-            egui::Checkbox::new(&mut on, "Allow agents to request sessions"),
+            egui::Checkbox::new(&mut on, "Allow agent requests"),
         );
         if r.changed() {
             *choice = Some(AgentAction::SetAccess(on));
         }
         let (text, tone) = match st.access {
-            None => ("Not read yet", Tone::Neutral),
-            Some(true) => ("On: paired clients can ask for a session", Tone::Warning),
-            Some(false) => ("Off: agents cannot ask for sessions", Tone::Neutral),
+            None => ("Loading\u{2026}", Tone::Neutral),
+            Some(true) => ("On", Tone::Warning),
+            Some(false) => ("Off", Tone::Neutral),
         };
         theme::status(ui, text, tone);
         if st.standing.live().is_some() {
-            small(
-                ui,
-                "The switch concerns paired clients only: the unattended access below works whether it is on or off.",
-            );
+            small(ui, "Unattended access works even when this is off.");
         }
         small(
             ui,
-            "LightVM limits what an agent can do through LightVM only; it does not limit what the agent's own app can already do on this computer.",
+            "LightVM cannot limit what the agent app does outside LightVM.",
         );
     });
     theme::divider(ui);
-    theme::row(
-        ui,
-        "Pair a client",
-        Some(
-            "Writes a pairing credential, valid 10 minutes, to a file only your user account can read. The LightVM MCP adapter reads it from there. It is never shown, copied or logged, and it grants nothing until you approve a request.",
-        ),
-        |ui| {
-            let on = st.access == Some(true);
-            // The pairing file holds the unattended access credential: a
-            // new pairing would replace it.
-            let standing = st.standing.live().is_some();
-            let hover = if standing {
-                "The pairing file holds the unattended access credential: revoke the unattended access first"
-            } else if on {
-                "Create the pairing file for an agent client"
-            } else {
-                "Turn agent access on first"
-            };
-            if standing {
-                small(
+    theme::row(ui, "Connection", None, |ui| {
+        if st.standing.live().is_some() {
+            // The file holds the unattended access credential: the app
+            // never replaces it.
+            small(ui, "Used by unattended access.");
+            return;
+        }
+        if st.access != Some(true) {
+            small(ui, "Agents cannot connect.");
+            return;
+        }
+        match &st.pairing {
+            RequestStatus::Done(f) if f.expires_at.millis_since(env.now) > 0 => {
+                theme::status(ui, "Agents can connect", Tone::Positive);
+            }
+            RequestStatus::Failed(f) => {
+                theme::notice(
                     ui,
-                    "Not available while the unattended access is active: its pairing file would be replaced.",
+                    &format!("Connection setup failed: {}. Retrying soon.", f.message),
+                    Tone::Danger,
                 );
             }
-            if button(
-                ui,
-                env.active && on && !standing && !st.pairing.is_pending(),
-                egui::Button::new("Pair a client…"),
-                "Pair a client",
-                hover,
-            ) {
-                *choice = Some(AgentAction::Pair);
-            }
-            match &st.pairing {
-                RequestStatus::Done(f) => {
-                    let expired = f.expires_at.millis_since(env.now) <= 0;
-                    if expired {
-                        small(ui, "The last pairing credential has expired.");
-                    } else {
-                        small(
-                            ui,
-                            &format!(
-                                "Pairing file ready until {}: {}",
-                                clock(f.expires_at),
-                                f.path.display()
-                            ),
-                        );
-                    }
-                }
-                RequestStatus::Failed(f) => {
-                    theme::notice(ui, &format!("Pairing failed: {}", f.message), Tone::Danger);
-                }
-                RequestStatus::Pending => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Writing the pairing file…");
-                    });
-                }
-                RequestStatus::Idle => {}
-            }
-        },
-    );
+            // Not written yet, or being written (it takes a moment).
+            _ => small(ui, "Setting up\u{2026}"),
+        }
+    });
 }
 
 /// Network endpoints the session may reach (ADR-0033): those of the chosen
@@ -846,35 +832,27 @@ fn network_grant_ui(
     theme::row(
         ui,
         "Network",
-        Some(
-            "The guest reaches only the endpoints ticked here, each one TCP service approved in the VM settings. Nothing ticked: the VM runs without network for this session.",
-        ),
+        Some("Only ticked endpoints. None: offline."),
         |ui| {
             let Some(v) = vm else {
                 small(ui, "Choose the VM first.");
                 return;
             };
             if v.config.network == NetworkProfile::Offline || endpoints.is_empty() {
-                small(
-                    ui,
-                    "This VM has no network endpoints (VM settings, Network): it runs without network for the session.",
-                );
+                small(ui, "No endpoints in the VM settings: offline.");
                 return;
             }
             if v.config.network == NetworkProfile::Nat && v.state != VmState::Stopped {
                 theme::notice(
                     ui,
-                    "This VM is running with NAT networking, which agent sessions never use: stop it first, or the approval is refused.",
+                    "Stop this VM first: agents cannot use its NAT network.",
                     Tone::Warning,
                 );
             }
             for e in endpoints {
                 let key = e.key();
                 let mut on = granted.contains(&key);
-                let text = format!(
-                    "{} \u{2192} {}:{} (inside the guest {}:{})",
-                    e.name, e.host, e.port, e.virtual_ip, e.port
-                );
+                let text = format!("{} \u{2192} {}:{}", e.name, e.host, e.port);
                 if ui
                     .add_enabled(editable, egui::Checkbox::new(&mut on, text))
                     .changed()
@@ -889,7 +867,7 @@ fn network_grant_ui(
             if !granted.is_empty() {
                 theme::notice(
                     ui,
-                    "An allowed endpoint receives whatever the guest sends to it.",
+                    "Ticked endpoints receive whatever the guest sends.",
                     Tone::Warning,
                 );
             }
@@ -899,7 +877,7 @@ fn network_grant_ui(
 
 fn requested_text(env: &AgentsEnv<'_>, r: &SessionRequestInfo) -> String {
     let vms = if r.requested_vms.is_empty() {
-        "no VM in particular".to_owned()
+        "any VM".to_owned()
     } else {
         r.requested_vms
             .iter()
@@ -908,7 +886,7 @@ fn requested_text(env: &AgentsEnv<'_>, r: &SessionRequestInfo) -> String {
             .join(", ")
     };
     let caps = if r.requested_capabilities.is_empty() {
-        "nothing in particular".to_owned()
+        "nothing specific".to_owned()
     } else {
         r.requested_capabilities
             .iter()
@@ -920,23 +898,10 @@ fn requested_text(env: &AgentsEnv<'_>, r: &SessionRequestInfo) -> String {
         format!("Asks for {vms}: {caps}.")
     } else {
         format!(
-            "Asks for {vms}: {caps}. Network endpoints asked for: {}.",
+            "Asks for {vms}: {caps}. Network: {}.",
             r.requested_endpoints.join(", ")
         )
     }
-}
-
-/// The verification code, large, with its accessible name.
-fn code_ui(ui: &mut egui::Ui, code: &str) {
-    let p = theme::Palette::of(ui);
-    let r = ui.add(egui::Label::new(
-        egui::RichText::new(code)
-            .size(30.0)
-            .monospace()
-            .strong()
-            .color(p.text),
-    ));
-    theme::accessible_name(&r, WidgetType::Label, &format!("Verification code {code}"));
 }
 
 fn request_ui(
@@ -953,7 +918,7 @@ fn request_ui(
             egui::Label::new(egui::RichText::new(&r.client_name).size(15.0).color(p.text))
                 .truncate(),
         );
-        theme::pill(ui, "Waiting for you", Tone::Accent);
+        theme::pill(ui, "Waiting", Tone::Accent);
         ui.label(
             egui::RichText::new(format!("expires in {}", countdown(env.now, r.expires_at)))
                 .small()
@@ -961,23 +926,12 @@ fn request_ui(
         );
     });
     ui.label(
-        egui::RichText::new("Purpose stated by the agent")
+        egui::RichText::new("Agent's purpose")
             .small()
             .color(p.text_weak),
     );
     ui.add(egui::Label::new(egui::RichText::new(&r.purpose).color(p.text)).wrap());
     small(ui, &requested_text(env, r));
-    ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new("Verification code")
-            .small()
-            .color(p.text_weak),
-    );
-    code_ui(ui, &r.verification_code);
-    small(
-        ui,
-        "Approve only if the agent shows exactly the same code. If it does not, deny the request.",
-    );
     ui.add_space(6.0);
     let reviewing = form.as_ref().is_some_and(|f| f.request_id == r.request_id);
     if reviewing {
@@ -991,9 +945,18 @@ fn request_ui(
         if button(
             ui,
             env.active,
-            theme::primary(ui, "Review and approve…"),
+            theme::primary(ui, "Allow…"),
+            &format!("Allow the request of {client}"),
+            "Safe defaults",
+        ) {
+            *choice = Some(AgentAction::QuickAllow(r.request_id));
+        }
+        if button(
+            ui,
+            env.active,
+            egui::Button::new("Customize…"),
             &format!("Review the request of {client}"),
-            "Choose the VM, what the agent may do and for how long",
+            "Choose VM, actions and duration",
         ) {
             *choice = Some(AgentAction::Review(r.request_id));
         }
@@ -1002,7 +965,7 @@ fn request_ui(
             env.active && !env.control_pending(|op| op == AgentOp::Deny(r.request_id)),
             theme::danger(ui, "Deny"),
             &format!("Deny the request of {client}"),
-            "The agent is told the request was denied",
+            "",
         ) {
             *choice = Some(AgentAction::Deny(r.request_id));
         }
@@ -1025,32 +988,24 @@ fn approve_form_ui(
     let pending = f.sent && approval.is_some_and(|a| a.status.is_pending());
     let editable = !pending;
     theme::divider(ui);
-    theme::row(
-        ui,
-        "Virtual machine",
-        Some("The agent gets exactly one VM; every other VM stays out of its reach."),
-        |ui| {
-            if env.state.vms.is_empty() {
-                small(ui, "The catalog has no VM.");
-            }
-            for v in &env.state.vms {
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(editable, |ui| {
-                        ui.radio_value(&mut f.vm, Some(v.vm_id), v.name.as_str());
-                    });
-                    let (s, tone) = crate::dashboard::vm_state(v.state);
-                    theme::pill(ui, s, tone);
+    theme::row(ui, "Virtual machine", None, |ui| {
+        if env.state.vms.is_empty() {
+            small(ui, "No VMs.");
+        }
+        for v in &env.state.vms {
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(editable, |ui| {
+                    ui.radio_value(&mut f.vm, Some(v.vm_id), v.name.as_str());
                 });
-            }
-        },
-    );
+                let (s, tone) = crate::dashboard::vm_state(v.state);
+                theme::pill(ui, s, tone);
+            });
+        }
+    });
     theme::divider(ui);
-    theme::row(
-        ui,
-        "What it may do",
-        Some("Anything not ticked is refused by the supervisor."),
-        |ui| capabilities_ui(ui, &mut f.caps, editable),
-    );
+    theme::row(ui, "Allowed", None, |ui| {
+        capabilities_ui(ui, &mut f.caps, editable);
+    });
     theme::divider(ui);
     network_grant_ui(ui, env, f.vm, &mut f.endpoints, editable);
     tools_grant_ui(ui, env, f.vm, &mut f.caps, &mut f.tools, editable);
@@ -1062,60 +1017,43 @@ fn approve_form_ui(
     theme::row(
         ui,
         "Keyboard and mouse",
-        Some(
-            "Only one of you types at a time. While the agent has control, your input in the console is not sent; you can take control back at any moment.",
-        ),
+        Some("You can take control back anytime."),
         |ui| {
             ui.add_enabled(
                 editable && input,
-                egui::Checkbox::new(
-                    &mut f.give_input,
-                    "Give keyboard and mouse to the agent now",
-                ),
+                egui::Checkbox::new(&mut f.give_input, "Give control now"),
             )
-            .on_disabled_hover_text("Needs \u{201c}Type and use the mouse\u{201d}");
+            .on_disabled_hover_text("Needs \u{201c}Use keyboard and mouse\u{201d}");
         },
     );
     theme::divider(ui);
-    theme::row(
-        ui,
-        "Duration",
-        Some("The session ends by itself after this time."),
-        |ui| {
-            ui.add_enabled_ui(editable, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (s, label) in DURATIONS {
-                        ui.selectable_value(&mut f.duration_s, s, label);
-                    }
-                });
+    theme::row(ui, "Duration", None, |ui| {
+        ui.add_enabled_ui(editable, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (s, label) in DURATIONS {
+                    ui.selectable_value(&mut f.duration_s, s, label);
+                }
             });
-        },
-    );
+        });
+    });
     theme::divider(ui);
-    theme::row(
-        ui,
-        "Limits",
-        Some("Over the limit the supervisor refuses further actions."),
-        |ui| {
-            ui.add_enabled_ui(editable, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for q in QuotaPreset::ALL {
-                        ui.selectable_value(&mut f.quotas, q, q.label());
-                    }
-                });
+    theme::row(ui, "Limits", None, |ui| {
+        ui.add_enabled_ui(editable, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for q in QuotaPreset::ALL {
+                    ui.selectable_value(&mut f.quotas, q, q.label());
+                }
             });
-            small(ui, &f.quotas.description());
-        },
-    );
+        });
+        small(ui, &f.quotas.description());
+    });
     theme::divider(ui);
     theme::row(
         ui,
-        "If the agent stops answering",
-        Some(
-            "The agent must check in within this time; otherwise the session ends and its VM is stopped.",
-        ),
+        "If the agent goes silent",
+        Some("The session ends and the VM stops after:"),
         |ui| {
             ui.add_enabled_ui(editable, |ui| {
                 ui.horizontal(|ui| {
@@ -1127,14 +1065,6 @@ fn approve_form_ui(
             });
         },
     );
-    theme::divider(ui);
-    ui.add_enabled(
-        editable,
-        egui::Checkbox::new(
-            &mut f.code_matches,
-            format!("The agent shows the code {}", r.verification_code),
-        ),
-    );
     if f.sent
         && let Some(RequestStatus::Failed(e)) = approval.map(|a| &a.status)
     {
@@ -1144,7 +1074,7 @@ fn approve_form_ui(
     if pending {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("Waiting for the supervisor…");
+            ui.label("Working\u{2026}");
         });
     }
     ui.add_space(8.0);
@@ -1155,7 +1085,7 @@ fn approve_form_ui(
             !pending,
             egui::Button::new("Cancel"),
             "Cancel the review",
-            "Back to the request; nothing is sent",
+            "",
         ) {
             *choice = Some(AgentAction::CancelReview);
         }
@@ -1164,24 +1094,22 @@ fn approve_form_ui(
             env.active && !pending,
             theme::danger(ui, "Deny"),
             &format!("Deny the request of {client}"),
-            "The agent is told the request was denied",
+            "",
         ) {
             *choice = Some(AgentAction::Deny(r.request_id));
         }
         let ready = f.approval();
         let hover = if f.vm.is_none() {
-            "Choose the VM"
+            "Choose a VM"
         } else if f.caps.is_empty() {
             "Tick at least one action"
-        } else if !f.code_matches {
-            "Confirm that the agent shows the same code"
         } else {
-            "The agent receives the session"
+            ""
         };
         if button(
             ui,
             env.active && !pending && ready.is_some(),
-            theme::primary(ui, "Approve session"),
+            theme::primary(ui, "Approve"),
             &format!("Approve the session of {client}"),
             hover,
         ) && let Some(a) = ready
@@ -1195,17 +1123,240 @@ fn approve_form_ui(
 pub fn approval_error(f: &crate::service::Failure) -> String {
     use lightvm_proto::ErrorCode;
     match f.code {
-        Some(ErrorCode::ResourceLimit) => {
-            "Another agent session is active: only one at a time. End it first.".into()
-        }
-        Some(ErrorCode::NotFound) => {
-            "The request is no longer waiting (expired, withdrawn or already decided), or the VM no longer exists.".into()
-        }
-        Some(ErrorCode::StateConflict) => {
-            "The agent disconnected meanwhile: the request was withdrawn.".into()
-        }
+        Some(ErrorCode::ResourceLimit) => "Another agent session is active. End it first.".into(),
+        Some(ErrorCode::NotFound) => "The request is no longer waiting, or the VM is gone.".into(),
+        Some(ErrorCode::StateConflict) => "The agent disconnected.".into(),
         _ => format!("Not approved: {}", f.message),
     }
+}
+
+/// One-click approval of a session request (ADR-0040), shown on any page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickApproval {
+    /// Request shown.
+    pub request_id: SessionRequestId,
+    /// VM chosen by the user when the request does not settle it.
+    pub vm: Option<VmId>,
+    /// Allow was sent.
+    pub sent: bool,
+    /// Give keyboard focus to "Later" (first frame).
+    pub focus: bool,
+}
+
+impl QuickApproval {
+    /// Dialog for a request, nothing chosen or sent yet.
+    pub fn new(request_id: SessionRequestId) -> Self {
+        Self {
+            request_id,
+            vm: None,
+            sent: false,
+            focus: true,
+        }
+    }
+}
+
+/// Choice made in the one-click approval dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuickChoice {
+    /// Allow with the safe defaults.
+    Allow(SessionApproval),
+    /// Deny the request.
+    Deny,
+    /// Open the full approval form.
+    Customize,
+    /// Hide the dialog for this request (it stays in the AI Workspace).
+    Later,
+}
+
+/// Width of the one-click approval dialog.
+const QUICK_WIDTH: f32 = 480.0;
+
+/// The one-click approval dialog: who asks, why (plain text, bounded),
+/// the VM, what the agent will be able to do, then Allow, Deny, Later and
+/// Customize…. When the request went away after a failed Allow, only the
+/// reason and Close remain.
+pub fn quick_approval_ui(
+    ui: &egui::Ui,
+    env: &AgentsEnv<'_>,
+    q: &mut QuickApproval,
+) -> Option<QuickChoice> {
+    let ctx = ui.ctx().clone();
+    let st = &env.state.agents;
+    let request = st.request(q.request_id);
+    let approval = st
+        .approval
+        .as_ref()
+        .filter(|a| q.sent && a.request_id == q.request_id);
+    let pending = approval.is_some_and(|a| a.status.is_pending());
+    let error = match approval.map(|a| &a.status) {
+        Some(RequestStatus::Failed(f)) => Some(approval_error(f)),
+        _ => None,
+    };
+    let focus = std::mem::replace(&mut q.focus, false);
+    let mut choice = None;
+    let modal = egui::Modal::new(egui::Id::new("lightvm_quick_approval"))
+        .frame(crate::dialogs::frame(ui))
+        .show(&ctx, |ui| {
+            ui.set_width(QUICK_WIDTH);
+            let p = theme::Palette::of(ui);
+            let Some(r) = request else {
+                ui.label(
+                    egui::RichText::new("The session was not allowed")
+                        .size(17.0)
+                        .color(p.text),
+                );
+                if let Some(e) = &error {
+                    ui.add_space(8.0);
+                    theme::notice(ui, e, Tone::Danger);
+                }
+                ui.add_space(16.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new("Close").min_size(egui::vec2(96.0, 0.0)))
+                        .clicked()
+                    {
+                        choice = Some(QuickChoice::Later);
+                    }
+                });
+                return;
+            };
+            // Plain text from the agent: labels, never markup.
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!(
+                        "Allow \u{201c}{}\u{201d} to use a VM?",
+                        r.client_name
+                    ))
+                    .size(17.0)
+                    .color(p.text),
+                )
+                .wrap(),
+            );
+            ui.label(
+                egui::RichText::new(format!("Expires in {}", countdown(env.now, r.expires_at)))
+                    .small()
+                    .color(p.text_weak),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("Agent's purpose")
+                    .small()
+                    .color(p.text_weak),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("lightvm_quick_purpose")
+                .max_height(110.0)
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(&r.purpose).color(p.text)).wrap());
+                });
+            ui.add_space(8.0);
+
+            let vms = &env.state.vms;
+            let fixed = quick_vm(r, vms);
+            let vm = fixed.or(q.vm);
+            if vms.is_empty() {
+                theme::notice(ui, "No VMs to allow.", Tone::Warning);
+            } else if let Some(id) = fixed {
+                ui.label(egui::RichText::new(format!("VM: {}", env.vm_name(id))).color(p.text));
+            } else {
+                ui.label(egui::RichText::new("Choose a VM:").color(p.text));
+                for id in quick_vm_choices(r, vms) {
+                    ui.add_enabled_ui(!pending, |ui| {
+                        ui.radio_value(&mut q.vm, Some(id), env.vm_name(id));
+                    });
+                }
+            }
+            let f = quick_form(r, vms, vm);
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("It can:").color(p.text));
+            for c in &f.caps {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("\u{2022} {}", capability_text(*c)))
+                            .color(p.text_weak),
+                    )
+                    .wrap(),
+                );
+            }
+            let mut terms = format!(
+                "For {}. You can pause or revoke it anytime.",
+                DURATIONS
+                    .iter()
+                    .find(|(s, _)| *s == f.duration_s)
+                    .map_or("a limited time", |(_, l)| l)
+            );
+            if f.give_input {
+                terms.push_str(" It gets keyboard and mouse now.");
+            }
+            ui.add_space(4.0);
+            small(ui, &terms);
+            let not_granted = not_granted_text(r, &f);
+            if !not_granted.is_empty() {
+                ui.add_space(4.0);
+                small(ui, &format!("Not included: {not_granted}."));
+            }
+            if let Some(e) = &error {
+                ui.add_space(8.0);
+                theme::notice(ui, e, Tone::Danger);
+            }
+            if pending {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Working\u{2026}");
+                });
+            }
+            ui.add_space(16.0);
+            let ready = f.approval();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!pending, egui::Button::new("Customize…"))
+                    .on_hover_text("Choose VM, actions and duration")
+                    .clicked()
+                {
+                    choice = Some(QuickChoice::Customize);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let size = egui::vec2(88.0, 0.0);
+                    let allow = ui.add_enabled(
+                        env.active && !pending && ready.is_some(),
+                        theme::primary(ui, "Allow").min_size(size),
+                    );
+                    let allow = if vm.is_none() {
+                        allow.on_disabled_hover_text("Choose a VM first")
+                    } else {
+                        allow
+                    };
+                    if allow.clicked()
+                        && let Some(a) = ready.clone()
+                    {
+                        choice = Some(QuickChoice::Allow(a));
+                    }
+                    if ui
+                        .add_enabled(
+                            env.active && !pending,
+                            theme::danger(ui, "Deny").min_size(size),
+                        )
+                        .clicked()
+                    {
+                        choice = Some(QuickChoice::Deny);
+                    }
+                    let later = ui
+                        .add_enabled(!pending, egui::Button::new("Later").min_size(size))
+                        .on_hover_text("Keep it in AI Workspace");
+                    if focus {
+                        later.request_focus();
+                    }
+                    if later.clicked() {
+                        choice = Some(QuickChoice::Later);
+                    }
+                });
+            });
+        });
+    if choice.is_none() && !pending && modal.should_close() {
+        choice = Some(QuickChoice::Later);
+    }
+    choice
 }
 
 /// Input owner of the session's VM, as a short text.
@@ -1265,7 +1416,7 @@ fn session_controls(
                 format!("Resume the session of {client}"),
                 "Resume the agent session",
             ),
-            "The agent can act again",
+            "",
         ) {
             *choice = Some(AgentAction::Resume(id));
         }
@@ -1277,7 +1428,7 @@ fn session_controls(
             format!("Pause the session of {client}"),
             "Pause the agent session",
         ),
-        "The agent can still look, but its actions are refused; the VM keeps running",
+        "Blocks the agent's actions. The VM keeps running.",
     ) {
         *choice = Some(AgentAction::Pause(id));
     }
@@ -1291,7 +1442,7 @@ fn session_controls(
                 format!("Take keyboard and mouse back from {client}"),
                 "Take keyboard and mouse back from the agent",
             ),
-            "Your keyboard and mouse go to the VM again; keys held by the agent are released",
+            "",
         ) {
             *choice = Some(AgentAction::TakeInput(s.vm_id));
         }
@@ -1304,7 +1455,7 @@ fn session_controls(
                 format!("Give keyboard and mouse to {client}"),
                 "Give keyboard and mouse to the agent",
             ),
-            "The agent types and uses the mouse; your input is not sent until you take control back",
+            "Your input is ignored until you take control back.",
         )
     {
         *choice = Some(AgentAction::GiveInput(s.vm_id, id));
@@ -1317,7 +1468,7 @@ fn session_controls(
             format!("Revoke the session of {client}"),
             "Revoke the agent session",
         ),
-        "Ends the session at once; the VM keeps running",
+        "The VM keeps running.",
     ) {
         *choice = Some(AgentAction::Revoke(id));
     }
@@ -1340,12 +1491,12 @@ fn workspace_session(
         );
         state_pill(ui, s);
         if s.standing_grant_id.is_some() {
-            theme::pill(ui, "Approved automatically", Tone::Accent);
+            theme::pill(ui, "Auto-approved", Tone::Accent);
         }
         let input = input_text(env, s);
         theme::pill(
             ui,
-            &format!("Keyboard and mouse: {input}"),
+            &format!("Control: {input}"),
             if input == "agent" {
                 Tone::Warning
             } else {
@@ -1363,13 +1514,12 @@ fn workspace_session(
     );
     ui.add_space(4.0);
     ui.label(
-        egui::RichText::new("Objective stated by the agent")
+        egui::RichText::new("Agent's purpose")
             .small()
             .color(p.text_weak),
     );
     ui.add(egui::Label::new(egui::RichText::new(&s.purpose).color(p.text)).wrap());
     ui.add_space(4.0);
-    ui.label(egui::RichText::new("So far").small().color(p.text_weak));
     small(ui, &usage_text(s));
     let reports = &env.state.reports;
     if let Some(tail) = reports.tail.get(&s.session_id)
@@ -1387,7 +1537,7 @@ fn workspace_session(
         small(
             ui,
             &format!(
-                "Last {} of {} actions recorded by LightVM; all of them are in the report.",
+                "Last {} of {} actions.",
                 tail.events.len(),
                 thousands(u64::from(tail.total))
             ),
@@ -1404,7 +1554,7 @@ fn workspace_session(
             true,
             theme::subtle("Details"),
             &format!("Details of the session of {}", s.client_name),
-            "Objective, limits, actions, screenshots and outcome of the session",
+            "",
         ) {
             *choice = Some(AgentAction::Details(s.session_id));
         }
@@ -1427,26 +1577,26 @@ fn screen_ui(
     }
     if env.watch != Some(s.session_id) {
         if taken == 0 {
-            small(ui, "The agent has taken no screenshot yet.");
+            small(ui, "No screenshots yet.");
         } else if button(
             ui,
             true,
-            egui::Button::new("Show the agent's latest screenshot"),
+            egui::Button::new("Latest screenshot"),
             &format!("Show the latest screenshot of {}", s.client_name),
-            "Shown here only, kept in memory, never saved by the app; it can show anything on the guest screen",
+            "",
         ) {
             *choice = Some(AgentAction::WatchScreen(Some(s.session_id)));
         }
         return;
     }
     ui.horizontal(|ui| {
-        ui.label("Latest screenshot taken by the agent");
+        ui.label("Latest screenshot");
         if button(
             ui,
             true,
             theme::subtle("Hide"),
             &format!("Hide the screenshots of {}", s.client_name),
-            "Stop showing the agent's screenshots",
+            "",
         ) {
             *choice = Some(AgentAction::WatchScreen(None));
         }
@@ -1455,9 +1605,9 @@ fn screen_ui(
         small(
             ui,
             if taken == 0 {
-                "The agent has taken no screenshot yet."
+                "No screenshots yet."
             } else {
-                "Reading the report\u{2026}"
+                "Loading\u{2026}"
             },
         );
         return;
@@ -1470,11 +1620,10 @@ fn screen_ui(
             small(
                 ui,
                 &format!(
-                    "Screenshot {} \u{b7} {}\u{d7}{} \u{b7} SHA-256 {}",
+                    "Screenshot {} \u{b7} {}\u{d7}{}",
                     shown.shot + 1,
                     img.size[0],
                     img.size[1],
-                    crate::reports::short_hash(&img.sha256)
                 ),
             );
         }
@@ -1485,7 +1634,7 @@ fn screen_ui(
         _ => {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Reading the screenshot\u{2026}");
+                ui.label("Loading\u{2026}");
             });
         }
     }
@@ -1511,9 +1660,9 @@ pub fn session_page_ui(
     let Some(client) = client else {
         let why = match reports.header_errors.get(&id) {
             Some(f) if f.code == Some(lightvm_proto::ErrorCode::NotFound) => {
-                "The report of this session no longer exists."
+                "This session's report was deleted."
             }
-            Some(_) => "The report of this session could not be read.",
+            Some(_) => "This session's report could not be read.",
             None => "The session is no longer listed.",
         };
         theme::page_header(ui, "Agent session", why, |ui| {
@@ -1549,13 +1698,8 @@ pub fn session_page_ui(
         .or_else(|| report.map(|r| r.objective.as_str()))
         .or_else(|| summary.map(|r| r.objective.as_str()))
         .unwrap_or_default();
-    theme::group_title(ui, "Objective");
+    theme::group_title(ui, "Agent's purpose");
     theme::card(ui, |ui| {
-        ui.label(
-            egui::RichText::new("Purpose stated by the agent")
-                .small()
-                .color(p.text_weak),
-        );
         ui.add(egui::Label::new(egui::RichText::new(purpose).color(p.text)).wrap());
     });
 
@@ -1569,7 +1713,7 @@ pub fn session_page_ui(
                     ui.label(s.termination.map_or("ended", termination_text));
                 } else {
                     ui.label(time_left(env.now, s.expires_at));
-                    ui.label(format!("\u{b7} keyboard and mouse: {}", input_text(env, s)));
+                    ui.label(format!("\u{b7} control: {}", input_text(env, s)));
                 }
             });
             if s.state != SessionState::Terminated {
@@ -1598,7 +1742,7 @@ pub fn session_page_ui(
                 None => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Reading the report\u{2026}");
+                        ui.label("Loading report\u{2026}");
                     });
                 }
             });
@@ -1621,12 +1765,9 @@ pub fn session_page_ui(
                     });
                     theme::row(ui, "Network", None, |ui| {
                         if s.network_endpoints.is_empty() {
-                            ui.label("No network: the VM runs offline for this session");
+                            ui.label("None (offline)");
                         } else {
-                            ui.label(format!(
-                                "Only these endpoints: {}",
-                                s.network_endpoints.join(", ")
-                            ));
+                            ui.label(s.network_endpoints.join(", "));
                         }
                     });
                     theme::row(ui, "Time", None, |ui| {
@@ -1650,7 +1791,7 @@ pub fn session_page_ui(
         .collect();
     if !entries.is_empty() {
         ui.add_space(14.0);
-        theme::group_title(ui, "Seen by this app");
+        theme::group_title(ui, "App log");
         theme::card(ui, |ui| {
             egui::Grid::new("lightvm_session_log")
                 .num_columns(2)
@@ -1662,11 +1803,6 @@ pub fn session_page_ui(
                         ui.end_row();
                     }
                 });
-            ui.add_space(4.0);
-            small(
-                ui,
-                "Session events this app saw while it was open (request, approval, input handovers, pause, end).",
-            );
         });
     }
     choice
@@ -1706,8 +1842,8 @@ pub fn banner_ui(
             };
             ui.label(
                 egui::RichText::new(format!(
-                    "Agent \u{201c}{}\u{201d} asks for a session \u{b7} code {}{more}",
-                    r.client_name, r.verification_code
+                    "Agent \u{201c}{}\u{201d} asks for a session{more}",
+                    r.client_name
                 ))
                 .color(p.text),
             );
@@ -1716,7 +1852,7 @@ pub fn banner_ui(
                 true,
                 theme::primary(ui, "Review"),
                 "Review the session requests",
-                "Open the Agents page",
+                "",
             ) {
                 choice = Some(AgentAction::Open);
             }
@@ -1733,7 +1869,7 @@ pub fn banner_ui(
                     "Agent session active"
                 };
                 let text = format!(
-                    "{what} on {} \u{b7} {} \u{b7} keyboard and mouse: {} \u{b7} {}",
+                    "{what} on {} \u{b7} {} \u{b7} control: {} \u{b7} {}",
                     env.vm_name(s.vm_id),
                     s.client_name,
                     input_text(env, s),
@@ -1757,9 +1893,9 @@ pub fn banner_ui(
                     ui.spacing_mut().item_spacing.x = 6.0;
                     // Always enabled: the app asks the supervisor, which
                     // reports if it cannot.
-                    let stop = ui.add(theme::danger(ui, "Emergency Stop")).on_hover_text(
-                        "Immediately terminates all VMs and revokes the agent sessions",
-                    );
+                    let stop = ui
+                        .add(theme::danger(ui, "Emergency Stop"))
+                        .on_hover_text("Kills all VMs and ends agent sessions.");
                     theme::accessible_name(
                         &stop,
                         WidgetType::Button,
@@ -1777,7 +1913,7 @@ pub fn banner_ui(
                         true,
                         theme::subtle("Details"),
                         "Open the agent session",
-                        "Objective, limits and events of the session",
+                        "",
                     ) {
                         choice = Some(AgentAction::Details(s.session_id));
                     }
@@ -1827,7 +1963,7 @@ pub fn standing_error(op: StandingOp, f: &crate::service::Failure) -> String {
     use lightvm_proto::ErrorCode;
     match (op, f.code) {
         (StandingOp::Create, Some(ErrorCode::StateConflict)) => {
-            "Another unattended access is active: only one at a time. Revoke it first.".into()
+            "Another unattended access is active. Revoke it first.".into()
         }
         (StandingOp::Create, Some(ErrorCode::NotFound)) => "The VM no longer exists.".into(),
         (StandingOp::Create, Some(ErrorCode::InvalidArgument)) => {
@@ -1835,10 +1971,10 @@ pub fn standing_error(op: StandingOp, f: &crate::service::Failure) -> String {
         }
         (StandingOp::Create, _) => f.message.clone(),
         (StandingOp::Revoke(_), _) => {
-            format!("The unattended access was not revoked: {}", f.message)
+            format!("Not revoked: {}", f.message)
         }
         (StandingOp::Confirm(_), _) => {
-            format!("The unattended access was not confirmed: {}", f.message)
+            format!("Not confirmed: {}", f.message)
         }
     }
 }
@@ -1849,19 +1985,19 @@ fn ended_text(env: &AgentsEnv<'_>, g: &StandingGrant) -> String {
     match g.state {
         StandingGrantState::Revoked { cause, at } => match cause {
             StandingRevokeCause::User => format!(
-                "The last unattended access, on {vm}, was revoked on {}.",
+                "Previous access on {vm}: revoked {}.",
                 crate::baselines::format_time(at)
             ),
             StandingRevokeCause::EmergencyStop => format!(
-                "The last unattended access, on {vm}, was revoked by the Emergency Stop on {}.",
+                "Previous access on {vm}: ended by Emergency Stop {}.",
                 crate::baselines::format_time(at)
             ),
             StandingRevokeCause::VmDeleted => {
-                "The last unattended access was revoked: its VM was deleted.".to_owned()
+                "Previous access ended: its VM was deleted.".to_owned()
             }
         },
         StandingGrantState::Expired { at } => format!(
-            "The last unattended access, on {vm}, expired on {}.",
+            "Previous access on {vm}: expired {}.",
             crate::baselines::format_time(at)
         ),
         StandingGrantState::Active | StandingGrantState::Suspended => String::new(),
@@ -1903,17 +2039,13 @@ fn standing_ui(
     crate::empty_state(
         ui,
         "No unattended access.",
-        "Lets one agent work on one VM for up to 7 days without approving each session, also across LightVM restarts. Create it only for a VM you dedicate to that agent.",
+        "Let one agent use one VM for up to 7 days without asking you.",
     );
     if let Some(g) = &st.ended {
         small(ui, &ended_text(env, g));
     }
     ui.add_space(4.0);
-    let hover = if st.loaded {
-        "Choose the VM, what the agent may do and for how many days"
-    } else {
-        "Waiting for the supervisor"
-    };
+    let hover = if st.loaded { "" } else { "Loading\u{2026}" };
     if button(
         ui,
         env.active && st.loaded,
@@ -1953,26 +2085,25 @@ fn standing_live_ui(
     if suspended {
         theme::notice(
             ui,
-            "Suspended: VM configuration changed \u{2014} Confirm to allow sessions again with the current settings. Until then every request is denied.",
+            "VM settings changed: requests are denied until you confirm.",
             Tone::Warning,
         );
     }
     if let Some(StandingFile::Unusable(why)) = &st.file {
         theme::notice(
             ui,
-            &format!(
-                "The pairing file of the unattended access is missing or unusable ({why}): the agent cannot connect. Revoke it and create it again."
-            ),
+            &format!("The agent cannot connect ({why}). Revoke and create it again."),
             Tone::Danger,
         );
     }
     ui.add_space(4.0);
     theme::row(ui, "Client", None, |ui| {
         // Plain text given by the user: a label.
-        ui.label(g.client_name.as_deref().map_or_else(
-            || "Any client (the name is not checked)".to_owned(),
-            |c| format!("Only \u{201c}{c}\u{201d} (name declared by the client)"),
-        ));
+        ui.label(
+            g.client_name
+                .as_deref()
+                .map_or_else(|| "Any".to_owned(), |c| format!("Only \u{201c}{c}\u{201d}")),
+        );
     });
     theme::row(ui, "Expires", None, |ui| {
         ui.label(format!(
@@ -1981,7 +2112,7 @@ fn standing_live_ui(
             days_left(env.now, g.expires_at)
         ));
     });
-    theme::row(ui, "Sessions approved automatically", None, |ui| {
+    theme::row(ui, "Auto-approved sessions", None, |ui| {
         let live = if st.live_session.is_some()
             || env
                 .state
@@ -1989,22 +2120,17 @@ fn standing_live_ui(
                 .live()
                 .any(|s| s.standing_grant_id == Some(g.grant_id))
         {
-            " \u{b7} one is active now"
+            " \u{b7} 1 active now"
         } else {
             ""
         };
         ui.label(format!("{}{live}", g.sessions_approved));
     });
-    theme::row(ui, "Last activity", None, |ui| {
-        ui.label(g.last_session_at.map_or_else(
-            || "No session yet".to_owned(),
-            |t| {
-                format!(
-                    "Last session approved on {}",
-                    crate::baselines::format_time(t)
-                )
-            },
-        ));
+    theme::row(ui, "Last session", None, |ui| {
+        ui.label(
+            g.last_session_at
+                .map_or_else(|| "None yet".to_owned(), crate::baselines::format_time),
+        );
     });
     theme::row(ui, "Allowed", None, |ui| {
         let caps: Vec<&str> = g
@@ -2015,15 +2141,9 @@ fn standing_live_ui(
             .collect();
         ui.add(egui::Label::new(caps.join("; ")).wrap());
         if g.network_endpoints.is_empty() {
-            small(ui, "No network: the VM runs offline in its sessions.");
+            small(ui, "No network.");
         } else {
-            small(
-                ui,
-                &format!(
-                    "Network: only these endpoints: {}",
-                    g.network_endpoints.join(", ")
-                ),
-            );
+            small(ui, &format!("Network: {}", g.network_endpoints.join(", ")));
         }
     });
     if let Some((at, reason)) = &st.last_denied {
@@ -2045,7 +2165,7 @@ fn standing_live_ui(
                 env.active && !busy,
                 theme::primary(ui, "Confirm"),
                 "Confirm the unattended access",
-                "Allow sessions again with the VM's current settings",
+                "Accept the current VM settings",
             )
         {
             *choice = Some(AgentAction::ConfirmStanding(g.grant_id));
@@ -2055,7 +2175,7 @@ fn standing_live_ui(
             env.active && !busy,
             theme::danger(ui, "Revoke\u{2026}"),
             "Revoke the unattended access",
-            "Its pairing credential stops working and its session ends; the VM keeps running",
+            "The VM keeps running.",
         ) {
             *choice = Some(AgentAction::RevokeStanding(g.grant_id));
         }
@@ -2081,10 +2201,10 @@ fn standing_form_ui(
     theme::row(
         ui,
         "Virtual machine",
-        Some("One VM only. Dedicate it to the agent: it stays running between sessions."),
+        Some("Use a VM dedicated to the agent."),
         |ui| {
             if env.state.vms.is_empty() {
-                small(ui, "The catalog has no VM.");
+                small(ui, "No VMs.");
             }
             for v in &env.state.vms {
                 ui.horizontal(|ui| {
@@ -2098,12 +2218,9 @@ fn standing_form_ui(
         },
     );
     theme::divider(ui);
-    theme::row(
-        ui,
-        "What it may do",
-        Some("Each session gets what it asks for among these; anything else is denied."),
-        |ui| capabilities_ui(ui, &mut f.caps, editable),
-    );
+    theme::row(ui, "Allowed", None, |ui| {
+        capabilities_ui(ui, &mut f.caps, editable);
+    });
     theme::divider(ui);
     network_grant_ui(ui, env, f.vm, &mut f.endpoints, editable);
     let tools =
@@ -2112,15 +2229,12 @@ fn standing_form_ui(
             .filter(|t| t.enabled);
     tools_grant_ui(ui, env, f.vm, &mut f.caps, &mut f.tools, editable);
     if f.vm.is_some() && tools.is_none() {
-        small(
-            ui,
-            "Guest Tools capabilities (commands, clipboard, file transfer, application controls, shared folders, USB devices) are offered when LightVM Tools are turned on in the VM settings.",
-        );
+        small(ui, "Turn on LightVM Tools in the VM settings for more.");
     }
     if tools.is_none_or(|t| t.usb_devices.is_empty()) {
         let mut usb = false;
         ui.add_enabled(false, egui::Checkbox::new(&mut usb, "Use USB devices"))
-            .on_disabled_hover_text("No USB device is allowed in the VM settings");
+            .on_disabled_hover_text("No USB devices allowed in the VM settings");
     }
     theme::divider(ui);
     let input = f.caps.contains(&Capability::VmInput);
@@ -2130,58 +2244,43 @@ fn standing_form_ui(
     theme::row(
         ui,
         "Keyboard and mouse",
-        Some("You can take control back at any moment from the console or the bar at the top."),
+        Some("You can take control back anytime."),
         |ui| {
             ui.add_enabled(
                 editable && input,
-                egui::Checkbox::new(
-                    &mut f.give_input,
-                    "Give keyboard and mouse to the agent at the start of each session",
-                ),
+                egui::Checkbox::new(&mut f.give_input, "Give control at each session start"),
             )
-            .on_disabled_hover_text("Needs \u{201c}Type and use the mouse\u{201d}");
+            .on_disabled_hover_text("Needs \u{201c}Use keyboard and mouse\u{201d}");
         },
     );
     theme::divider(ui);
-    theme::row(
-        ui,
-        "Lifetime",
-        Some("The unattended access ends by itself after this time; then you create it again."),
-        |ui| {
-            ui.add_enabled_ui(editable, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (s, label) in STANDING_DURATIONS {
-                        ui.selectable_value(&mut f.duration_s, s, label);
-                    }
-                });
+    theme::row(ui, "Duration", None, |ui| {
+        ui.add_enabled_ui(editable, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (s, label) in STANDING_DURATIONS {
+                    ui.selectable_value(&mut f.duration_s, s, label);
+                }
             });
-        },
-    );
+        });
+    });
     theme::divider(ui);
-    theme::row(
-        ui,
-        "Limits of each session",
-        Some("Over the limit the supervisor refuses further actions in that session."),
-        |ui| {
-            ui.add_enabled_ui(editable, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for q in QuotaPreset::ALL {
-                        ui.selectable_value(&mut f.quotas, q, q.label());
-                    }
-                });
+    theme::row(ui, "Limits per session", None, |ui| {
+        ui.add_enabled_ui(editable, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for q in QuotaPreset::ALL {
+                    ui.selectable_value(&mut f.quotas, q, q.label());
+                }
             });
-            small(ui, &f.quotas.description());
-        },
-    );
+        });
+        small(ui, &f.quotas.description());
+    });
     theme::divider(ui);
     theme::row(
         ui,
-        "If the agent stops answering",
-        Some(
-            "The agent must check in within this time; otherwise its session ends. The VM keeps running.",
-        ),
+        "If the agent goes silent",
+        Some("Its session ends after:"),
         |ui| {
             ui.add_enabled_ui(editable, |ui| {
                 ui.horizontal(|ui| {
@@ -2196,10 +2295,8 @@ fn standing_form_ui(
     theme::divider(ui);
     theme::row(
         ui,
-        "Expected client name",
-        Some(
-            "Optional. Requests must declare exactly this name; it is declared by the client, not a proof of identity.",
-        ),
+        "Client name",
+        Some("Optional. Not a proof of identity."),
         |ui| {
             let r = ui.add_enabled(
                 editable,
@@ -2217,17 +2314,17 @@ fn standing_form_ui(
             true,
             egui::Button::new("Cancel"),
             "Cancel the unattended access",
-            "Nothing is created",
+            "",
         ) {
             *choice = Some(AgentAction::CancelStanding);
         }
         let ready = f.spec().is_some();
         let hover = if f.vm.is_none() {
-            "Choose the VM"
+            "Choose a VM"
         } else if !ready {
             "Tick at least one action"
         } else {
-            "See what changes before creating it"
+            ""
         };
         if button(
             ui,
@@ -2260,7 +2357,7 @@ fn standing_summary_ui(
         .checked_add_millis(i64::from(f.duration_s) * 1000)
         .unwrap_or(env.now);
     ui.label(
-        egui::RichText::new("What changes compared with a session you approve")
+        egui::RichText::new("Before you create it")
             .size(15.0)
             .color(p.text),
     );
@@ -2277,7 +2374,7 @@ fn standing_summary_ui(
     });
     theme::row(ui, "Until", None, |ui| {
         ui.label(format!(
-            "{} (about {})",
+            "{} ({})",
             crate::baselines::format_time(until),
             STANDING_DURATIONS
                 .iter()
@@ -2304,12 +2401,12 @@ fn standing_summary_ui(
             });
         }
         if f.endpoints.is_empty() {
-            small(ui, "No network: the VM runs offline in its sessions.");
+            small(ui, "No network.");
         } else {
             small(
                 ui,
                 &format!(
-                    "Network: only these endpoints: {}",
+                    "Network: {}",
                     f.endpoints.iter().cloned().collect::<Vec<_>>().join(", ")
                 ),
             );
@@ -2321,7 +2418,7 @@ fn standing_summary_ui(
         egui::Checkbox::new(
             &mut f.understood,
             format!(
-                "I understand: sessions on {vm} are approved without asking me until {}",
+                "I understand: sessions on {vm} start without asking me until {}",
                 crate::baselines::format_time(until)
             ),
         ),
@@ -2335,7 +2432,7 @@ fn standing_summary_ui(
     if pending {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("Waiting for the supervisor\u{2026}");
+            ui.label("Working\u{2026}");
         });
     }
     ui.add_space(8.0);
@@ -2345,7 +2442,7 @@ fn standing_summary_ui(
             !pending,
             egui::Button::new("Cancel"),
             "Cancel the unattended access",
-            "Nothing is created",
+            "",
         ) {
             *choice = Some(AgentAction::CancelStanding);
         }
@@ -2354,7 +2451,7 @@ fn standing_summary_ui(
             !pending,
             egui::Button::new("Back"),
             "Back to the unattended access choices",
-            "Change what is granted",
+            "",
         ) {
             f.reviewing = false;
         }
@@ -2362,12 +2459,12 @@ fn standing_summary_ui(
         if button(
             ui,
             env.active && !pending && ready.is_some(),
-            theme::primary(ui, "Create unattended access"),
+            theme::primary(ui, "Create"),
             "Create the unattended access",
             if f.understood {
-                "Writes its pairing file; sessions are then approved without asking you"
+                ""
             } else {
-                "Confirm that you understand what changes"
+                "Tick the box first"
             },
         ) && let Some(spec) = ready
         {
@@ -2385,19 +2482,19 @@ pub fn standing_banner_ui(ui: &mut egui::Ui, env: &AgentsEnv<'_>) -> Option<Agen
     let mut choice = None;
     let mut text = if g.state == StandingGrantState::Suspended {
         format!(
-            "Unattended agent access suspended on {} (VM configuration changed) until {}",
+            "Unattended access suspended on {} (VM settings changed) until {}",
             env.vm_name(g.vm_id),
             crate::baselines::format_time(g.expires_at)
         )
     } else {
         format!(
-            "Unattended agent access active on {} until {}",
+            "Unattended access on {} until {}",
             env.vm_name(g.vm_id),
             crate::baselines::format_time(g.expires_at)
         )
     };
     if matches!(st.file, Some(StandingFile::Unusable(_))) {
-        text.push_str(" \u{b7} pairing file missing: the agent cannot connect");
+        text.push_str(" \u{b7} the agent cannot connect");
     }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -2414,9 +2511,9 @@ pub fn standing_banner_ui(ui: &mut egui::Ui, env: &AgentsEnv<'_>) -> Option<Agen
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let stop = ui.add(theme::danger(ui, "Emergency Stop")).on_hover_text(
-                "Immediately terminates all VMs, revokes the agent sessions and the unattended access",
-            );
+            let stop = ui
+                .add(theme::danger(ui, "Emergency Stop"))
+                .on_hover_text("Kills all VMs and revokes all agent access.");
             theme::accessible_name(
                 &stop,
                 WidgetType::Button,
@@ -2434,7 +2531,7 @@ pub fn standing_banner_ui(ui: &mut egui::Ui, env: &AgentsEnv<'_>) -> Option<Agen
                 env.active && !st.pending(|op| op != StandingOp::Create),
                 theme::danger(ui, "Revoke\u{2026}"),
                 "Revoke the unattended agent access",
-                "Its pairing credential stops working and its session ends; the VM keeps running",
+                "The VM keeps running.",
             ) {
                 choice = Some(AgentAction::RevokeStanding(g.grant_id));
             }
@@ -2443,7 +2540,7 @@ pub fn standing_banner_ui(ui: &mut egui::Ui, env: &AgentsEnv<'_>) -> Option<Agen
                 true,
                 theme::subtle("Details"),
                 "Open the unattended access",
-                "Open the AI Workspace page",
+                "",
             ) {
                 choice = Some(AgentAction::Open);
             }
@@ -2480,26 +2577,25 @@ pub fn standing_notice_ui(ui: &egui::Ui, env: &AgentsEnv<'_>) -> Option<Standing
             ui.set_width(460.0);
             let p = theme::Palette::of(ui);
             ui.label(
-                egui::RichText::new("Unattended agent access is active")
+                egui::RichText::new("Unattended access is on")
                     .size(17.0)
                     .color(p.text),
             );
             ui.add_space(6.0);
             let mut body = format!(
-                "An agent can use {} without asking you until {}: its sessions are approved automatically, and the VM stays running between them. Sessions approved so far: {}.",
+                "An agent can use {} without asking you until {}. Sessions so far: {}.",
                 env.vm_name(g.vm_id),
                 crate::baselines::format_time(g.expires_at),
                 g.sessions_approved
             );
             if g.state == StandingGrantState::Suspended {
-                body.push_str("\n\nIt is suspended: the VM configuration changed. Requests are denied until you confirm it on the AI Workspace page.");
+                body.push_str("\n\nSuspended: VM settings changed. Confirm it in AI Workspace.");
             }
             if let Some(StandingFile::Unusable(why)) = &st.file {
                 body.push_str(&format!(
-                    "\n\nIts pairing file is missing or unusable ({why}): the agent cannot connect. Revoke it and create it again."
+                    "\n\nThe agent cannot connect ({why}). Revoke and create it again."
                 ));
             }
-            body.push_str("\n\nYou can revoke it now, or later from the AI Workspace page or the bar at the top of the window.");
             ui.add(egui::Label::new(egui::RichText::new(body).color(p.text_weak)).wrap());
             ui.add_space(16.0);
             ui.horizontal(|ui| {
@@ -2508,7 +2604,7 @@ pub fn standing_notice_ui(ui: &egui::Ui, env: &AgentsEnv<'_>) -> Option<Standing
                     true,
                     theme::danger(ui, "Revoke\u{2026}"),
                     "Revoke the unattended access now",
-                    "Asks for a confirmation",
+                    "",
                 ) {
                     choice = Some(StandingNoticeChoice::Revoke);
                 }
@@ -2517,7 +2613,7 @@ pub fn standing_notice_ui(ui: &egui::Ui, env: &AgentsEnv<'_>) -> Option<Standing
                     true,
                     theme::primary(ui, "Keep it"),
                     "Keep the unattended access",
-                    "It stays active; the bar at the top of the window shows it",
+                    "",
                 ) {
                     choice = Some(StandingNoticeChoice::Keep);
                 }
@@ -2544,10 +2640,7 @@ fn tools_grant_ui(
         return;
     };
     theme::divider(ui);
-    small(
-        ui,
-        "Guest Tools: every permission starts off. Shared folders expose the selected host files to this guest.",
-    );
+    small(ui, "Guest Tools");
     for (cap, label) in INTEGRATIONS {
         let enabled = match cap {
             GuestExec => config.guest_exec,
@@ -2674,7 +2767,11 @@ mod tests {
         assert!(!f.caps.contains(&Capability::VmReset));
         assert!(!f.caps.contains(&Capability::VmStop));
         assert_eq!(f.vm, None);
-        // Incomplete: no VM, code not confirmed.
+        // Incomplete: no VM.
         assert!(f.approval().is_none());
+        // One-click: input handed over, the rest listed as not granted.
+        let q = quick_form(&req, &[], None);
+        assert!(q.give_input);
+        assert_eq!(not_granted_text(&req, &q), "stop the VM; reset the VM");
     }
 }

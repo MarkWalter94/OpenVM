@@ -11,8 +11,9 @@
 //! long operations shown as progress and cancelled only by the Emergency
 //! Stop.
 //!
-//! F4: Agents page (agent access switch, pairing of a client, session
-//! requests with their verification code, approval of one VM with
+//! F4: Agents page (agent access switch, remembered and keeping the pairing
+//! file up to date, ADR-0040; session requests allowed in one click from any
+//! page or customized, approval of one VM with
 //! capabilities, duration and limits, sessions with pause, revocation and
 //! input control, session page) and the agent session indicator on every
 //! page, full screen console included, with the Emergency Stop.
@@ -52,6 +53,7 @@ pub mod file_drag;
 pub mod keymap;
 pub mod libraries;
 pub mod media_library;
+pub mod monitor;
 pub mod pairing;
 pub mod render;
 pub mod reports;
@@ -60,6 +62,7 @@ pub mod settings;
 pub mod snapshots;
 pub mod theme;
 pub mod transfers;
+pub mod tray;
 pub mod vm_settings;
 pub mod vmware_import;
 pub mod wizard;
@@ -516,13 +519,6 @@ pub fn report_file_name(
     format!("lightvm-session-{client}-{date}-{time}.{ext}")
 }
 
-/// "Pair a client" dialog.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PairingDialog {
-    sent: bool,
-    focus: bool,
-}
-
 /// Close of the app with running VMs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Closing {
@@ -538,6 +534,9 @@ enum Closing {
     Finishing,
 }
 
+/// Wait before writing the pairing file again after a failure.
+pub const PAIRING_RETRY: Duration = Duration::from_secs(30);
+
 /// Wait for the OS to apply a full screen change before the window state
 /// reported by the OS wins again.
 const FULLSCREEN_SETTLE: Duration = Duration::from_secs(1);
@@ -550,7 +549,19 @@ struct TicketRequest {
 }
 
 /// UI state.
+/// Notification area icon (item 17): off unless the desktop binary turns it
+/// on, so tests never create a real icon.
+#[derive(Default)]
+struct MonitorUi {
+    enabled: bool,
+    started: bool,
+    tray: Option<tray::Tray>,
+    notifier: monitor::Notifier,
+}
+
 pub struct LightVmApp {
+    /// Notification area icon and notifications (item 17).
+    monitor: MonitorUi,
     section: Section,
     theme: UiTheme,
     applied_theme: Option<UiTheme>,
@@ -627,7 +638,19 @@ pub struct LightVmApp {
     /// Approval form of a session request.
     approve_form: Option<agents::ApproveForm>,
     revoke_dialog: Option<RevokeDialog>,
-    pairing_dialog: Option<PairingDialog>,
+    /// One-click approval shown for the oldest waiting request (ADR-0040).
+    quick_approval: Option<agents::QuickApproval>,
+    /// The one-click approval was drawn in the last frame.
+    quick_shown: bool,
+    /// Requests whose one-click approval the user put off ("Later", Deny,
+    /// Customize…) in this app run.
+    quick_dismissed: std::collections::BTreeSet<lightvm_proto::ipc::SessionRequestId>,
+    /// The remembered agent access was checked on this connection.
+    access_checked: bool,
+    /// Last automatic pairing request, and the wait before another one
+    /// after a failure.
+    pairing_sent: Option<Instant>,
+    pairing_retry: Duration,
     /// Creation form of the unattended access (ADR-0039).
     standing_form: Option<agents::StandingForm>,
     standing_revoke: Option<StandingRevokeDialog>,
@@ -676,6 +699,7 @@ impl LightVmApp {
             theme: UiTheme::Dark,
             applied_theme: None,
             animate,
+            monitor: MonitorUi::default(),
             simulated_console: false,
             texture: None,
             pixels: vec![egui::Color32::BLACK; FB_WIDTH * FB_HEIGHT],
@@ -726,7 +750,12 @@ impl LightVmApp {
             agent_session: None,
             approve_form: None,
             revoke_dialog: None,
-            pairing_dialog: None,
+            quick_approval: None,
+            quick_shown: false,
+            quick_dismissed: Default::default(),
+            access_checked: false,
+            pairing_sent: None,
+            pairing_retry: PAIRING_RETRY,
             standing_form: None,
             standing_revoke: None,
             standing_notice: StandingNotice::Unchecked,
@@ -796,6 +825,11 @@ impl LightVmApp {
         self.service_error = None;
         self.section = Section::Dashboard;
         self.applied_service = None;
+        // A new supervisor numbers its requests again.
+        self.quick_approval = None;
+        self.quick_dismissed.clear();
+        self.access_checked = false;
+        self.pairing_sent = None;
     }
 
     /// QEMU of the running supervisor, as far as the app knows it: missing
@@ -956,7 +990,7 @@ impl LightVmApp {
         self.agent_session = None;
         self.approve_form = None;
         self.revoke_dialog = None;
-        self.pairing_dialog = None;
+        self.quick_approval = None;
         self.standing_form = None;
         self.standing_revoke = None;
         self.service_error = None;
@@ -1249,8 +1283,13 @@ impl LightVmApp {
         self.fullscreen
     }
 
-    /// A confirmation dialog is open.
+    /// A dialog is open (the one-click agent approval included).
     pub fn dialog_open(&self) -> bool {
+        self.other_dialog_open() || self.quick_shown
+    }
+
+    /// A dialog other than the one-click agent approval is open.
+    fn other_dialog_open(&self) -> bool {
         self.dialog.is_some()
             || self.baseline_dialog.is_some()
             || self.snapshot_dialog.is_some()
@@ -1258,9 +1297,21 @@ impl LightVmApp {
             || self.revoke_dialog.is_some()
             || self.standing_revoke.is_some()
             || self.standing_notice == StandingNotice::Open
-            || self.pairing_dialog.is_some()
             || self.report_dialog.is_some()
             || self.catalog_move.is_some()
+    }
+
+    /// Request shown in the one-click approval dialog, if any.
+    pub fn quick_approval(&self) -> Option<lightvm_proto::ipc::SessionRequestId> {
+        self.quick_shown
+            .then(|| self.quick_approval.as_ref().map(|q| q.request_id))
+            .flatten()
+    }
+
+    /// Wait before writing the pairing file again after a failure (tests).
+    #[doc(hidden)]
+    pub fn set_pairing_retry(&mut self, d: Duration) {
+        self.pairing_retry = d;
     }
 
     /// Report screenshot shown on the session page, if any.
@@ -1394,9 +1445,11 @@ impl LightVmApp {
         self.track_keyboard_navigation(&ctx);
         self.collect_restart();
         self.check_standing_notice();
+        self.sync_agent_access(&ctx);
         self.poll_starting(&ctx);
         self.sync_fullscreen(&ctx);
         self.handle_close_request(&ctx);
+        self.sync_monitor(&ctx);
         let image_active = if self.section == Section::Console
             && ctx.input(|i| i.viewport().focused.unwrap_or(false))
             && !self.dialog_open()
@@ -1544,8 +1597,8 @@ impl LightVmApp {
         self.revoke_dialog_ui(ui);
         self.standing_notice_ui(ui);
         self.standing_revoke_ui(ui);
-        self.pairing_dialog_ui(ui);
         self.report_dialog_ui(ui);
+        self.quick_approval_ui(ui);
         self.close_dialog_ui(ui, &ctx);
         self.catalog_move_ui(ui, &ctx);
         self.emergency_stop_over_dialogs(&ctx);
@@ -1744,7 +1797,7 @@ impl LightVmApp {
                 }
                 let r = ui
                     .add(b)
-                    .on_hover_text("Immediately terminates all VMs and revokes the agent sessions");
+                    .on_hover_text("Stops all VMs and agent sessions now");
                 theme::accessible_name(
                     &r,
                     egui::WidgetType::Button,
@@ -1754,7 +1807,17 @@ impl LightVmApp {
             })
             .inner;
         if clicked {
-            self.send(ServiceCommand::EmergencyStop);
+            self.emergency_stop();
+        }
+    }
+
+    /// Emergency Stop: the supervisor stops every VM and ends the agent
+    /// sessions; the remembered agent access is turned off (ADR-0040).
+    fn emergency_stop(&mut self) {
+        self.send(ServiceCommand::EmergencyStop);
+        if self.settings.agent_access {
+            self.settings.agent_access = false;
+            self.save_settings();
         }
     }
 
@@ -1762,11 +1825,7 @@ impl LightVmApp {
         let Some(srv) = &mut self.service else {
             theme::page_header(ui, agents::TITLE, agents::DESCRIPTION, |_| {});
             theme::card(ui, |ui| {
-                empty_state(
-                    ui,
-                    "Agent sessions are not available: the supervisor is not running.",
-                    "Start it from Settings, Supervisor.",
-                );
+                empty_state(ui, "Supervisor not running.", "Start it in Settings.");
             });
             return;
         };
@@ -1936,14 +1995,23 @@ impl LightVmApp {
     fn run_agent_action(&mut self, a: agents::AgentAction, state: &ServiceState) {
         use agents::AgentAction as A;
         match a {
-            A::SetAccess(on) => self.send(ServiceCommand::SetAgentAccess(on)),
-            A::Pair => {
-                self.pairing_dialog = Some(PairingDialog {
-                    sent: false,
-                    focus: true,
-                });
+            A::SetAccess(on) => {
+                self.send(ServiceCommand::SetAgentAccess(on));
+                // Remembered across restarts (ADR-0040).
+                self.access_checked = true;
+                if self.settings.agent_access != on {
+                    self.settings.agent_access = on;
+                    self.save_settings();
+                }
+            }
+            A::QuickAllow(id) => {
+                self.approve_form = None;
+                self.quick_dismissed.remove(&id);
+                self.quick_approval = Some(agents::QuickApproval::new(id));
             }
             A::Review(id) => {
+                // The full form takes over from the one-click approval.
+                self.quick_dismissed.insert(id);
                 self.approve_form = state
                     .agents
                     .request(id)
@@ -1967,6 +2035,7 @@ impl LightVmApp {
                 {
                     self.approve_form = None;
                 }
+                self.quick_dismissed.insert(id);
                 self.send(ServiceCommand::DenySession(id));
             }
             A::Pause(id) => self.send(ServiceCommand::PauseSession(id)),
@@ -2021,7 +2090,7 @@ impl LightVmApp {
                 self.shown_shot = None;
                 self.section = Section::Agents;
             }
-            A::EmergencyStop => self.send(ServiceCommand::EmergencyStop),
+            A::EmergencyStop => self.emergency_stop(),
             A::Refresh => {
                 self.send(ServiceCommand::GetAgentAccess);
                 self.send(ServiceCommand::ListSessionRequests);
@@ -2177,7 +2246,8 @@ impl LightVmApp {
         }
         let spec = dialogs::ConfirmSpec {
             title: format!("Revoke the unattended access to {}?", d.vm_name),
-            body: "Its pairing credential stops working at once, also on an open connection, and its pairing file is removed. Its current session, if any, ends. The VM keeps running. To allow unattended access again you create a new one.".into(),
+            body: "Its credential stops working now and any session ends. The VM keeps running."
+                .into(),
             confirm: "Revoke unattended access".into(),
             destructive: true,
         };
@@ -2236,7 +2306,7 @@ impl LightVmApp {
         let spec = dialogs::ConfirmSpec {
             title: format!("Revoke the session of \u{201c}{}\u{201d}?", d.client),
             body: format!(
-                "The agent loses access to \u{201c}{}\u{201d} at once and its connection is closed; it needs a new approval to come back. Actions it already sent may still complete. The VM keeps running.",
+                "The agent loses access to \u{201c}{}\u{201d} now. The VM keeps running.",
                 d.vm_name
             ),
             confirm: "Revoke session".into(),
@@ -2309,10 +2379,7 @@ impl LightVmApp {
                         && !overwrite
                     {
                         conflict = true;
-                        error = Some(
-                            "A file with this name already exists there. Replace it, or Cancel and export again with another name."
-                                .into(),
-                        );
+                        error = Some("This file already exists. Replace it?".into());
                     } else {
                         error = Some(f.message);
                     }
@@ -2337,16 +2404,14 @@ impl LightVmApp {
         let spec = match &d.kind {
             ReportDialogKind::Verdict(_) => dialogs::ConfirmSpec {
                 title: "Set your verdict".into(),
-                body: format!(
-                    "Session of {who}. Your verdict becomes the outcome{current}, recorded as decided by \u{201c}local user\u{201d} with the time. Earlier verdicts stay in the report's history; the agent's declaration is not changed."
-                ),
+                body: format!("Session of {who}. It replaces the outcome{current}."),
                 confirm: "Record verdict".into(),
                 destructive: false,
             },
             ReportDialogKind::Verify(_) => dialogs::ConfirmSpec {
                 title: "Run the automatic check".into(),
                 body: format!(
-                    "Session of {who}. LightVM checks the agent's last screenshot for the LightVM test fixture screen (reference blocks and marker). It is meant for test VMs that show the fixture; on any other screen the result is failed or inconclusive. The result replaces the outcome{current} and is attributed to the verifier."
+                    "Session of {who}. Checks the last screenshot for the test fixture marker. Replaces the outcome{current}."
                 ),
                 confirm: "Run check".into(),
                 destructive: false,
@@ -2362,9 +2427,7 @@ impl LightVmApp {
             },
             ReportDialogKind::Export { .. } => dialogs::ConfirmSpec {
                 title: "Export the session report".into(),
-                body: format!(
-                    "Session of {who}. The report is written to a file you choose: objective, limits, every recorded action, screenshot hashes and the outcome. Typed text is never in it, only its length and SHA-256."
-                ),
+                body: format!("Session of {who}. Typed text is never included."),
                 confirm: if conflict {
                     "Replace the file".into()
                 } else {
@@ -2375,7 +2438,7 @@ impl LightVmApp {
             ReportDialogKind::Delete => dialogs::ConfirmSpec {
                 title: "Delete the report?".into(),
                 body: format!(
-                    "Session of {who}. The report and its {stored} stored screenshot{} are removed from this computer. Copies you exported are not touched. This cannot be undone.",
+                    "Session of {who}, with {stored} screenshot{}. Exported copies stay. This cannot be undone.",
                     if stored == 1 { "" } else { "s" }
                 ),
                 confirm: "Delete report".into(),
@@ -2405,16 +2468,8 @@ impl LightVmApp {
                 ReportDialogKind::Verify(m) => {
                     ui.add_space(10.0);
                     ui.add_enabled_ui(enabled, |ui| {
-                        ui.radio_value(
-                            m,
-                            Some(FixtureMarker::Present),
-                            "The marker should be on screen",
-                        );
-                        ui.radio_value(
-                            m,
-                            Some(FixtureMarker::Absent),
-                            "The marker should not be on screen",
-                        );
+                        ui.radio_value(m, Some(FixtureMarker::Present), "Marker on screen");
+                        ui.radio_value(m, Some(FixtureMarker::Absent), "Marker not on screen");
                     });
                     m.is_some()
                 }
@@ -2425,25 +2480,17 @@ impl LightVmApp {
                 } if !done => {
                     ui.add_space(10.0);
                     ui.add_enabled_ui(enabled && !conflict, |ui| {
-                        ui.radio_value(format, ReportFormat::Markdown, "Markdown, to read");
-                        ui.radio_value(
-                            format,
-                            ReportFormat::Json,
-                            "JSON, the canonical report for tools",
-                        );
+                        ui.radio_value(format, ReportFormat::Markdown, "Markdown");
+                        ui.radio_value(format, ReportFormat::Json, "JSON");
                         ui.add_space(6.0);
                         let text = format!(
-                            "Also save the {stored} stored screenshot{} in a folder next to it",
+                            "Include the {stored} screenshot{}",
                             if stored == 1 { "" } else { "s" }
                         );
                         ui.add_enabled(stored > 0, egui::Checkbox::new(screenshots, text));
                     });
                     if *screenshots {
-                        theme::notice(
-                            ui,
-                            "Screenshots can show anything that was on the guest screen, passwords included.",
-                            theme::Tone::Warning,
-                        );
+                        theme::notice(ui, "Screenshots may show passwords.", theme::Tone::Warning);
                     }
                     true
                 }
@@ -2521,61 +2568,134 @@ impl LightVmApp {
         }
     }
 
-    /// "Pair a client": explanation, then where the pairing file is.
-    fn pairing_dialog_ui(&mut self, ui: &egui::Ui) {
-        let Some(d) = &mut self.pairing_dialog else {
+    /// One-click approval of the oldest waiting request (ADR-0040), on any
+    /// page: not while another dialog is open, the full approval form is
+    /// open or the app is closing; never for a request put off in this run.
+    fn quick_approval_ui(&mut self, ui: &egui::Ui) {
+        self.quick_shown = false;
+        let Some(srv) = &mut self.service else {
+            self.quick_approval = None;
             return;
         };
+        let alive = srv.is_alive();
         let state = cached_state(&self.service, &self.state_cache).unwrap_or_default();
-        let now = self.fixed_now.unwrap_or_else(UtcTimestamp::now);
-        let focus = std::mem::replace(&mut d.focus, false);
-        let (spec, pending, error) = match (&state.agents.pairing, d.sent) {
-            (RequestStatus::Done(f), true) => (
-                dialogs::ConfirmSpec {
-                    title: "Pairing file ready".into(),
-                    body: format!(
-                        "Written to {}, readable only by your user account, valid until {} ({}).\n\nStart the LightVM MCP adapter, or restart your MCP client, now: it reads the file and asks for a session. The request appears on the Agents page with a verification code to compare with the one the agent shows.",
-                        f.path.display(),
-                        agents::clock(f.expires_at),
-                        agents::time_left(now, f.expires_at)
-                    ),
-                    confirm: "Done".into(),
-                    destructive: false,
-                },
-                false,
-                None,
-            ),
-            (status, sent) => (
-                dialogs::ConfirmSpec {
-                    title: "Pair an agent client".into(),
-                    body: "LightVM issues a pairing credential valid for 10 minutes and writes it to a file in your user profile that only your user account can read. The LightVM MCP adapter reads it from there.\n\nThe credential is never shown, copied or logged, and it gives no access to any VM: the agent can only ask for a session, which you approve here.".into(),
-                    confirm: "Write pairing file".into(),
-                    destructive: false,
-                },
-                sent && status.is_pending(),
-                match status {
-                    RequestStatus::Failed(f) if sent => Some(f.message.clone()),
-                    _ => None,
-                },
-            ),
+        let active = alive && state.connected;
+        // After a failed Allow whose request went away, the reason stays
+        // until the user closes it.
+        let failed_gone = self.quick_approval.as_ref().is_some_and(|q| {
+            q.sent
+                && state.agents.request(q.request_id).is_none()
+                && state.agents.approval.as_ref().is_some_and(|a| {
+                    a.request_id == q.request_id && matches!(a.status, RequestStatus::Failed(_))
+                })
+        });
+        if !failed_gone {
+            let next = state
+                .agents
+                .requests
+                .iter()
+                .find(|r| !self.quick_dismissed.contains(&r.request_id))
+                .map(|r| r.request_id);
+            match next {
+                Some(id)
+                    if self
+                        .quick_approval
+                        .as_ref()
+                        .is_none_or(|q| q.request_id != id) =>
+                {
+                    self.quick_approval = Some(agents::QuickApproval::new(id));
+                }
+                Some(_) => {}
+                None => self.quick_approval = None,
+            }
+        }
+        if !active
+            || self.approve_form.is_some()
+            || self.other_dialog_open()
+            || self.closing.is_some()
+        {
+            return;
+        }
+        let Some(q) = &mut self.quick_approval else {
+            return;
         };
-        let ready = d.sent && matches!(state.agents.pairing, RequestStatus::Done(_));
-        match dialogs::confirm(
-            ui,
-            "lightvm_pairing_dialog",
-            &spec,
-            pending,
-            error.as_deref(),
-            focus,
-        ) {
-            Some(dialogs::Choice::Cancel) => self.pairing_dialog = None,
-            Some(dialogs::Choice::Confirm) if ready => self.pairing_dialog = None,
-            Some(dialogs::Choice::Confirm) => {
-                d.sent = true;
-                self.send(ServiceCommand::CreatePairing);
+        self.quick_shown = true;
+        let id = q.request_id;
+        let env = agents::AgentsEnv::new(
+            &state,
+            active,
+            self.fixed_now.unwrap_or_else(UtcTimestamp::now),
+        );
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        match agents::quick_approval_ui(ui, &env, q) {
+            Some(agents::QuickChoice::Allow(approval)) => {
+                q.sent = true;
+                self.send(ServiceCommand::ApproveSession {
+                    request_id: id,
+                    approval,
+                });
+            }
+            Some(agents::QuickChoice::Deny) => {
+                self.quick_approval = None;
+                self.run_agent_action(agents::AgentAction::Deny(id), &state);
+            }
+            Some(agents::QuickChoice::Customize) => {
+                self.quick_approval = None;
+                self.agent_session = None;
+                self.section = Section::Agents;
+                self.run_agent_action(agents::AgentAction::Review(id), &state);
+            }
+            Some(agents::QuickChoice::Later) => {
+                self.quick_approval = None;
+                self.quick_dismissed.insert(id);
             }
             None => {}
         }
+    }
+
+    /// Agent access remembered across restarts and the pairing file kept up
+    /// to date while it is on (ADR-0040).
+    ///
+    /// Once per connection, when the switch is first read off and the user
+    /// left it on, the app turns it on again. While it is on, with no live
+    /// unattended access (whose credential is in the same file and is never
+    /// replaced), the app writes a new pairing file when there is none or
+    /// the one written expires within [`agents::PAIRING_REFRESH_MS`]; after
+    /// a failure it waits [`PAIRING_RETRY`].
+    fn sync_agent_access(&mut self, ctx: &egui::Context) {
+        let alive = self.service.as_mut().is_some_and(|s| s.is_alive());
+        let Some(st) = self.state().filter(|s| alive && s.connected) else {
+            self.access_checked = false;
+            return;
+        };
+        let a = &st.agents;
+        if !self.access_checked
+            && let Some(on) = a.access
+        {
+            self.access_checked = true;
+            if !on && self.settings.agent_access {
+                self.send(ServiceCommand::SetAgentAccess(true));
+                return;
+            }
+        }
+        if a.access != Some(true) || !a.standing.loaded || a.standing.live().is_some() {
+            return;
+        }
+        let now = self.now();
+        let due = match &a.pairing {
+            RequestStatus::Idle => true,
+            RequestStatus::Pending => false,
+            RequestStatus::Done(f) => f.expires_at.millis_since(now) < agents::PAIRING_REFRESH_MS,
+            RequestStatus::Failed(_) => self
+                .pairing_sent
+                .is_none_or(|t| t.elapsed() >= self.pairing_retry),
+        };
+        if due {
+            self.pairing_sent = Some(Instant::now());
+            self.send(ServiceCommand::CreatePairing);
+        }
+        // Frames to notice the expiry (and the retry) while the app is idle.
+        ctx.request_repaint_after(PAIRING_RETRY);
     }
 
     fn dashboard_page(&mut self, ui: &mut egui::Ui) {
@@ -2584,7 +2704,7 @@ impl LightVmApp {
             if self.restart.is_some() {
                 theme::notice(
                     ui,
-                    "Supervisor restart in progress: running VMs are being stopped in an orderly way.",
+                    "Supervisor restarting: stopping running VMs.",
                     theme::Tone::Warning,
                 );
                 ui.add_space(14.0);
@@ -2595,11 +2715,7 @@ impl LightVmApp {
             }
             theme::group_title(ui, "Virtual machines");
             theme::card(ui, |ui| {
-                empty_state(
-                    ui,
-                    "The VM catalog is not available: the supervisor is not running.",
-                    "Start it from Settings, Supervisor.",
-                );
+                empty_state(ui, "Supervisor not running.", "Start it in Settings.");
             });
             return;
         };
@@ -2627,6 +2743,7 @@ impl LightVmApp {
 
         let qemu = self.supervisor_qemu();
         match dashboard_with_qemu_ui(ui, &state, pid, alive, qemu) {
+            Some(DashboardAction::Command(ServiceCommand::EmergencyStop)) => self.emergency_stop(),
             Some(DashboardAction::Command(c)) => self.send(c),
             Some(DashboardAction::QemuSettings) => self.section = Section::Settings,
             Some(DashboardAction::NewVm) => {
@@ -2751,7 +2868,7 @@ impl LightVmApp {
         match baselines::baselines_ui(ui, &env) {
             Some(baselines::BaselineAction::Back) => self.baselines_vm = None,
             Some(baselines::BaselineAction::EmergencyStop) => {
-                self.send(ServiceCommand::EmergencyStop);
+                self.emergency_stop();
             }
             Some(baselines::BaselineAction::Refresh) => {
                 self.send(ServiceCommand::Refresh);
@@ -2929,7 +3046,7 @@ impl LightVmApp {
                 self.snapshot_revert_notice = None;
             }
             Some(snapshots::SnapshotAction::EmergencyStop) => {
-                self.send(ServiceCommand::EmergencyStop);
+                self.emergency_stop();
             }
             Some(snapshots::SnapshotAction::Refresh) => {
                 self.send(ServiceCommand::Refresh);
@@ -3070,11 +3187,9 @@ impl LightVmApp {
             SnapshotConfirm::Take { .. } => Some(dialogs::ConfirmSpec {
                 title: format!("Take a snapshot of \u{201c}{name}\u{201d}?"),
                 body: if running_now {
-                    "The VM is running: the disk is snapshotted exactly as the guest left it, like a power cut at that instant (crash-consistent), with a thumbnail of the screen. No memory is saved: reverting to it later restarts the guest from that disk state with a normal boot."
-                        .to_owned()
+                    "Saves the disk as it is now, like a power cut. Memory is not saved.".to_owned()
                 } else {
-                    "The VM's disk state is saved exactly as it is, with a copy of the UEFI variables. No memory is saved: reverting to it later restarts the guest from that disk state with a normal boot."
-                        .to_owned()
+                    "Saves the disk and UEFI variables. Memory is not saved.".to_owned()
                 },
                 confirm: "Take snapshot".into(),
                 destructive: false,
@@ -3082,7 +3197,7 @@ impl LightVmApp {
             SnapshotConfirm::Revert { label, .. } => Some(dialogs::ConfirmSpec {
                 title: format!("Revert to \u{201c}{label}\u{201d}?"),
                 body: format!(
-                    "The current state of \u{201c}{name}\u{201d} is discarded: everything written to the disk since \u{201c}{label}\u{201d} and the UEFI variables changed after it are lost. No memory is ever saved by a snapshot: the guest starts from the saved disk state with a normal boot. Other snapshots are kept.\n\nThis cannot be undone."
+                    "Changes to \u{201c}{name}\u{201d} since \u{201c}{label}\u{201d} are lost. The guest boots normally. This cannot be undone."
                 ),
                 confirm: if running_now {
                     "Shut down and revert".into()
@@ -3093,14 +3208,13 @@ impl LightVmApp {
             }),
             SnapshotConfirm::Delete { label, .. } => Some(dialogs::ConfirmSpec {
                 title: format!("Delete snapshot \u{201c}{label}\u{201d}?"),
-                body: "It is removed from the VM's disk. The other snapshots keep their state; the snapshot the VM's current state descends from stays usable. This cannot be undone."
-                    .to_owned(),
+                body: "Other snapshots are kept. This cannot be undone.".to_owned(),
                 confirm: "Delete snapshot".into(),
                 destructive: true,
             }),
             SnapshotConfirm::Rename { .. } => Some(dialogs::ConfirmSpec {
                 title: format!("Rename snapshot of \u{201c}{name}\u{201d}?"),
-                body: "A new name and description. Nothing changes on the disk.".to_owned(),
+                body: "The disk does not change.".to_owned(),
                 confirm: "Save".into(),
                 destructive: false,
             }),
@@ -3138,15 +3252,12 @@ impl LightVmApp {
                     ..
                 } if running_now => {
                     ui.label(
-                        egui::RichText::new("The VM is running, so first:")
+                        egui::RichText::new("The VM is running. First:")
                             .color(theme::Palette::of(ui).text_weak),
                     );
                     ui.add_enabled(
                         enabled,
-                        egui::Checkbox::new(
-                            shut_down,
-                            format!("Shut down \u{201c}{name}\u{201d} normally first (a revert needs the VM off)"),
-                        ),
+                        egui::Checkbox::new(shut_down, format!("Shut down \u{201c}{name}\u{201d}")),
                     );
                     if let Some(keep) = &keep_label {
                         ui.add_enabled(
@@ -3154,7 +3265,7 @@ impl LightVmApp {
                             egui::Checkbox::new(
                                 snapshot_current,
                                 format!(
-                                    "Before that, take a snapshot of the current state (\u{201c}{}\u{201d})",
+                                    "Snapshot the current state (\u{201c}{}\u{201d})",
                                     keep.as_str()
                                 ),
                             ),
@@ -3345,7 +3456,7 @@ impl LightVmApp {
                 Some("The VM is no longer stopped: stop it first.")
             }
             (Some(v), _) if v.baselines.operation.is_some() && !pending => {
-                Some("A baseline operation is already in progress on this VM.")
+                Some("A baseline operation is already running on this VM.")
             }
             _ if other_pending => Some("Another baseline operation is in progress."),
             (_, BaselineConfirm::Restore { id, .. }) if exists(id).is_none() => {
@@ -3365,7 +3476,7 @@ impl LightVmApp {
             BaselineConfirm::Create { label } if d.unclean => dialogs::ConfirmSpec {
                 title: format!("\u{201c}{name}\u{201d} was not shut down cleanly"),
                 body: format!(
-                    "Its last run ended with a forced stop, an Emergency Stop, a crash or a supervisor restart, so its disk may hold incomplete writes. The safer way is to start it, shut it down from the guest, then create the baseline.\n\nIf you go on, \u{201c}{}\u{201d} is created anyway and stays marked Not verified.",
+                    "Its disk may hold incomplete writes. Safer: start it and shut it down from the guest first.\n\n\u{201c}{}\u{201d} will be marked Not verified.",
                     label.as_str()
                 ),
                 confirm: "Create unverified baseline".into(),
@@ -3374,7 +3485,7 @@ impl LightVmApp {
             BaselineConfirm::Create { label } => dialogs::ConfirmSpec {
                 title: format!("Create a baseline of \u{201c}{name}\u{201d}?"),
                 body: format!(
-                    "LightVM copies the VM's disk and UEFI variables, with the VM off, into the read-only baseline \u{201c}{}\u{201d}. Restoring it later brings the VM back to this state.\n\nFor a large disk this takes several minutes. The VM cannot be started meanwhile; only the Emergency Stop cancels the operation.",
+                    "Saves the disk as \u{201c}{}\u{201d}. May take minutes; the VM cannot start meanwhile.",
                     label.as_str()
                 ),
                 confirm: "Create baseline".into(),
@@ -3383,15 +3494,15 @@ impl LightVmApp {
             BaselineConfirm::Restore { label, .. } => {
                 let since = match vm.and_then(|v| v.baselines.current) {
                     Some(cur) => format!(
-                        "everything written since the restore of \u{201c}{}\u{201d}",
+                        "changes since the restore of \u{201c}{}\u{201d}",
                         baselines::label_of(list, cur).unwrap_or("the current baseline")
                     ),
-                    None => "the VM's disk as it is now".to_owned(),
+                    None => "its current disk state".to_owned(),
                 };
                 dialogs::ConfirmSpec {
                     title: format!("Restore \u{201c}{label}\u{201d}?"),
                     body: format!(
-                        "The current state of \u{201c}{name}\u{201d} is discarded: {since} and its UEFI variables are lost. The VM gets a fresh copy of the baseline and the guest starts from a normal boot (no RAM state is restored). Other baselines are kept.\n\nTo keep the current state, create a baseline of it first. This cannot be undone."
+                        "\u{201c}{name}\u{201d} loses {since}. The guest boots normally. This cannot be undone."
                     ),
                     confirm: "Discard and restore".into(),
                     destructive: true,
@@ -3400,7 +3511,7 @@ impl LightVmApp {
             BaselineConfirm::Delete { label, size, .. } => dialogs::ConfirmSpec {
                 title: format!("Delete baseline \u{201c}{label}\u{201d}?"),
                 body: format!(
-                    "The baseline ({}) is removed from the host permanently. The VM's current state does not change. This cannot be undone.",
+                    "Frees {}. The VM does not change. This cannot be undone.",
                     dashboard::format_bytes(*size)
                 ),
                 confirm: "Delete baseline".into(),
@@ -3408,10 +3519,7 @@ impl LightVmApp {
             },
         };
         let consent = if d.unclean {
-            Some((
-                "I understand: the baseline is marked Not verified",
-                &mut d.consent,
-            ))
+            Some(("Mark it Not verified", &mut d.consent))
         } else {
             None
         };
@@ -3577,7 +3685,7 @@ impl LightVmApp {
             Confirm::ForceStop(_) => (
                 dialogs::ConfirmSpec {
                     title: format!("Force stop \u{201c}{}\u{201d}?", d.name),
-                    body: "The VM is terminated at once, like pulling the plug: unsaved work in the guest is lost and its disk may need a check at the next boot.".into(),
+                    body: "Like pulling the plug: unsaved work is lost.".into(),
                     confirm: "Force stop".into(),
                     destructive: true,
                 },
@@ -3587,7 +3695,7 @@ impl LightVmApp {
             Confirm::Reset(_) => (
                 dialogs::ConfirmSpec {
                     title: format!("Reset \u{201c}{}\u{201d}?", d.name),
-                    body: "The guest restarts at once, like pressing the reset button: unsaved work in the guest is lost.".into(),
+                    body: "The guest restarts now: unsaved work is lost.".into(),
                     confirm: "Reset".into(),
                     destructive: true,
                 },
@@ -3597,7 +3705,8 @@ impl LightVmApp {
             Confirm::DetachInstall(_) => (
                 dialogs::ConfirmSpec {
                     title: format!("Remove the installation media from “{}”?", d.name),
-                    body: "The VM will boot from its own disk. The ISO stays in the registry and can be attached again from Edit.".into(),
+                    body: "The VM will boot from its disk. You can attach the ISO again from Edit."
+                        .into(),
                     confirm: "Remove media".into(),
                     destructive: false,
                 },
@@ -3607,10 +3716,8 @@ impl LightVmApp {
             Confirm::Delete(_) => (
                 dialogs::ConfirmSpec {
                     title: format!("Delete \u{201c}{}\u{201d}?", d.name),
-                    body: format!(
-                        "The VM \u{201c}{}\u{201d}, its virtual disk and its run files are removed permanently. Approved ISO media stay in the registry. This cannot be undone.",
-                        d.name
-                    ),
+                    body: "Its disk and files are removed. ISO media stay. This cannot be undone."
+                        .into(),
                     confirm: "Delete VM".into(),
                     destructive: true,
                 },
@@ -3649,7 +3756,7 @@ impl LightVmApp {
             (_, None) => false,
         };
         if !still_valid && !pending && error.is_none() {
-            error = Some("The VM state changed: the action is no longer possible.".into());
+            error = Some("The VM state changed: action no longer possible.".into());
         }
         let focus = std::mem::replace(&mut d.focus, false);
         let choice = dialogs::confirm(
@@ -3819,6 +3926,56 @@ impl LightVmApp {
                 ctx.request_repaint();
             }
             None => {}
+        }
+    }
+
+    /// Shows the notification area icon with the running VMs and the
+    /// notifications about agents (Windows; nothing elsewhere).
+    pub fn enable_tray(&mut self) {
+        self.monitor.enabled = true;
+    }
+
+    /// Keeps the icon in step with the supervisor state, shows the
+    /// notifications, and acts on what the user chose from the icon.
+    fn sync_monitor(&mut self, ctx: &egui::Context) {
+        if !self.monitor.enabled {
+            return;
+        }
+        if !self.monitor.started {
+            self.monitor.started = true;
+            let c = ctx.clone();
+            self.monitor.tray = tray::Tray::start(move || c.request_repaint());
+        }
+        let state = self.state();
+        let Some(tray) = &self.monitor.tray else {
+            return;
+        };
+        let mut chosen = Vec::new();
+        while let Some(e) = tray.try_event() {
+            chosen.push(e.0);
+        }
+        if let Some(state) = state.as_deref() {
+            tray.set(&monitor::Snapshot::from_state(state));
+            for n in self.monitor.notifier.update(state) {
+                tray.notify(&n);
+            }
+        }
+        for target in chosen {
+            self.open_monitor_target(ctx, target);
+        }
+    }
+
+    /// Brings the window back and opens what the user chose from the
+    /// notification area: the live console of a VM (read-only while an
+    /// agent has control), the AI Workspace page or the Dashboard.
+    pub fn open_monitor_target(&mut self, ctx: &egui::Context, target: monitor::Target) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        match target {
+            monitor::Target::Console(vm) => self.open_console(vm),
+            monitor::Target::Agents => self.section = Section::Agents,
+            monitor::Target::Dashboard => self.section = Section::Dashboard,
         }
     }
 
@@ -4001,7 +4158,7 @@ impl LightVmApp {
                     ui,
                     &format!("Console · {name}"),
                     &format!(
-                        "Click the screen to capture keyboard and mouse for the guest; {} gives them back.",
+                        "Click the screen to capture input; {} releases it.",
                         console::RELEASE_CHORD
                     ),
                     |_| {},
@@ -4150,11 +4307,7 @@ impl LightVmApp {
                 && !self.clipboard_sync.busy(),
             |ui| {
                 ui.horizontal(|ui| {
-                    if ui
-                        .button("Host text → Guest clipboard")
-                        .on_hover_text("Read the host clipboard once and send text to this guest")
-                        .clicked()
-                    {
+                    if ui.button("Host text → Guest clipboard").clicked() {
                         match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                             Ok(text) if text.len() <= 64 * 1024 && !text.contains('\0') => {
                                 self.send(ServiceCommand::GuestTools {
@@ -4165,19 +4318,13 @@ impl LightVmApp {
                             }
                             _ => {
                                 self.screenshot_status = Some((
-                                    "Host clipboard text is unavailable or exceeds 64 KiB".into(),
+                                    "No host clipboard text, or over 64 KiB".into(),
                                     theme::Tone::Warning,
                                 ));
                             }
                         }
                     }
-                    if ui
-                        .button("Guest text → Host clipboard")
-                        .on_hover_text(
-                            "Read guest clipboard text once and replace the host clipboard",
-                        )
-                        .clicked()
-                    {
+                    if ui.button("Guest text → Host clipboard").clicked() {
                         self.tools_clipboard_pending = Some((vm_id, run_id));
                         self.send(ServiceCommand::GuestTools {
                             vm_id,
@@ -4198,11 +4345,13 @@ impl LightVmApp {
                 });
             },
         );
-        if ui.checkbox(&mut self.clipboard_sync.enabled, "Synchronize clipboard text while the guest screen has focus")
-            .on_hover_text("Opt in for this console. Text is exchanged automatically only while it captures input, with no file transfer active.")
-            .changed() {
-                self.clipboard_sync.error = None;
-            }
+        if ui
+            .checkbox(&mut self.clipboard_sync.enabled, "Sync clipboard text")
+            .on_hover_text("Only while the console has input.")
+            .changed()
+        {
+            self.clipboard_sync.error = None;
+        }
         if let Some(error) = &self.clipboard_sync.error {
             ui.label(error);
         }
@@ -4215,7 +4364,7 @@ impl LightVmApp {
                 empty_state(
                     ui,
                     "No console connected.",
-                    "The supervisor is not running: start it from Settings.",
+                    "Supervisor not running: start it in Settings.",
                 );
             });
             return;
@@ -4228,7 +4377,7 @@ impl LightVmApp {
                     empty_state(
                         ui,
                         &format!("{name} is not running ({}).", s.to_lowercase()),
-                        "The console reconnects by itself when the VM is running again.",
+                        "The console reconnects when it runs again.",
                     );
                     return;
                 }
@@ -4237,7 +4386,7 @@ impl LightVmApp {
                         RequestStatus::Failed(f) if f.unsupported => empty_state(
                             ui,
                             "The console is not available.",
-                            "This supervisor does not provide display tickets yet.",
+                            "Not supported by this supervisor.",
                         ),
                         RequestStatus::Failed(f) => {
                             empty_state(ui, "The console could not be opened.", &f.message);
@@ -4275,7 +4424,7 @@ impl LightVmApp {
                 empty_state(
                     ui,
                     "No console connected.",
-                    "No VM is running. Start one from the Dashboard, then choose Console.",
+                    "No VM is running. Start one from the Dashboard.",
                 );
                 return;
             }
@@ -4345,12 +4494,7 @@ impl LightVmApp {
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        theme::page_header(
-            ui,
-            "Settings",
-            "LightVM preferences, saved in the user profile.",
-            |_| {},
-        );
+        theme::page_header(ui, "Settings", "LightVM preferences.", |_| {});
         if let Some(e) = &self.settings_error {
             theme::notice(ui, e, theme::Tone::Warning);
             ui.add_space(10.0);
@@ -4443,8 +4587,8 @@ impl LightVmApp {
                 theme::row(
                     ui,
                     "Simulated console",
-                    Some("Development build only: generates a test image. Not saved."),
-                    |ui| ui.checkbox(&mut self.animate, "Update the simulated framebuffer"),
+                    Some("Development build only."),
+                    |ui| ui.checkbox(&mut self.animate, "Animate"),
                 );
             });
         }
@@ -4486,9 +4630,7 @@ impl LightVmApp {
         theme::page_header(
             ui,
             "Console",
-            &format!(
-                "Simulated framebuffer {FB_WIDTH}×{FB_HEIGHT}, at most 10 updates/s. Not a real console."
-            ),
+            &format!("Simulated test image {FB_WIDTH}×{FB_HEIGHT}. Not a real console."),
             |_| {},
         );
 
@@ -4637,13 +4779,20 @@ fn agent_input_notice(ui: &mut egui::Ui, client: Option<&str>, taking: bool) -> 
                 );
                 ui.label(
                     egui::RichText::new(format!(
-                        "Input controlled by {who}: your keyboard and mouse are not sent to the guest."
+                        "Input controlled by {who}: your input is not sent."
                     ))
                     .color(p.text),
                 );
                 let r = ui.add_enabled(
                     !taking,
-                    theme::primary(ui, if taking { "Taking control…" } else { "Take control" }),
+                    theme::primary(
+                        ui,
+                        if taking {
+                            "Taking control…"
+                        } else {
+                            "Take control"
+                        },
+                    ),
                 );
                 theme::accessible_name(
                     &r,
@@ -4657,7 +4806,7 @@ fn agent_input_notice(ui: &mut egui::Ui, client: Option<&str>, taking: bool) -> 
 }
 
 /// Description under the Console title when no console is connected.
-const CONSOLE_DESCRIPTION: &str = "Screen of a running VM, with keyboard and mouse.";
+const CONSOLE_DESCRIPTION: &str = "Screen of a running VM.";
 
 /// Content of a page: vertical scrolling and maximum width, for lines that
 /// stay readable on wide screens too.
@@ -4730,7 +4879,7 @@ pub fn status_bar_ui(ui: &mut egui::Ui, info: &RenderingInfo) {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 theme::dot(ui, p.warning);
                 let text = format!(
-                    "Degraded mode (software): console at {} updates/s",
+                    "Software mode: console at {} updates/s",
                     render::DEGRADED_CONSOLE_FPS
                 );
                 ui.label(egui::RichText::new(text).small().color(p.warning))

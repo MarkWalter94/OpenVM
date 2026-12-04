@@ -539,7 +539,8 @@ async fn agent_ok(c: &mut Client, auth: &SessionAuth, call: AgentCall) -> Respon
 }
 
 /// Observe through the bridge: the reply, the chunked read, and the
-/// capture recorded in the session report like a screenshot.
+/// report: an observation whose image the agent fetched is recorded like a
+/// screenshot, one only compared is not.
 #[tokio::test(flavor = "multi_thread")]
 async fn observe_through_the_ipc_is_recorded_in_the_session_report() {
     let dir = temp_dir("observe-ipc");
@@ -727,7 +728,7 @@ async fn observe_through_the_ipc_is_recorded_in_the_session_report() {
         ResponseBody::SessionReport { report } => {
             assert_eq!(
                 report.screenshots_retained + report.screenshots_dropped,
-                2,
+                1,
                 "{report:?}"
             );
         }

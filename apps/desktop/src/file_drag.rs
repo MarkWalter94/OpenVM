@@ -13,7 +13,7 @@ pub fn start(_frame: &eframe::Frame, path: PathBuf) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let _ = path;
-        Err("Native file drag is unavailable on this host; use Receive…".into())
+        Err("Drag out is unavailable here; use Receive…".into())
     }
 }
 

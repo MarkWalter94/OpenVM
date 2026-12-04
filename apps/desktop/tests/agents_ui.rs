@@ -1,6 +1,7 @@
 //! Agents page and agent session indicator (F4), whole app with a stand-in
-//! supervisor: agent access off by default, approval with the verification
-//! code (one VM, capabilities, duration, limits, lease, input), denial,
+//! supervisor: agent access off by default and remembered, the pairing file
+//! kept up to date, the one-click approval on any page (ADR-0040), the full
+//! approval form (one VM, capabilities, duration, limits, lease, input), denial,
 //! pause/resume/revocation, input ownership in the console, the indicator
 //! on every page (full screen console included) with the Emergency Stop,
 //! the session page. No process, no IPC.
@@ -12,9 +13,11 @@ use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use lightvm_desktop::console::{ConsoleTarget, LiveConsole};
+use lightvm_desktop::pairing::PairingFile;
 use lightvm_desktop::service::{
     AgentControl, AgentOp, Approval, RequestStatus, ServiceCommand, ServiceState,
 };
+use lightvm_desktop::settings::UiSettings;
 use lightvm_desktop::{LightVmApp, Section};
 use lightvm_proto::ipc::{InputOwner, SessionApproval};
 use lightvm_proto::{Capability, InputEvent, SessionState, TerminationCause, VmState};
@@ -125,96 +128,225 @@ fn agent_access_is_off_by_default_and_explains_what_it_allows() {
     let (app, hs) = app(s);
     let mut h = harness(app);
     goto(&mut h, Section::Agents);
-    assert!(!checked(&h, "Allow agents to request sessions"));
-    h.get_by_label_contains("Off every time LightVM starts");
-    h.get_by_label_contains("nothing is granted until you approve a request");
-    h.get_by_label("Off: agents cannot ask for sessions");
-    // Pairing needs agent access.
-    assert!(!enabled(&h, "Pair a client"));
+    assert!(!checked(&h, "Allow agent requests"));
+    h.get_by_label("Turning it off ends agent sessions. VMs keep running.");
+    h.get_by_label("Off");
+    // No pairing file without agent access.
+    h.get_by_label("Agents cannot connect.");
+    assert!(h.query_by_label("Pair a client").is_none());
     h.get_by_label("No session requests.");
     h.get_by_label("No agent session is active.");
     // No text field, no indicator without sessions or requests.
     assert_eq!(common::text_fields(&h), 0);
     assert!(h.query_by_label(BANNER_STOP).is_none());
 
-    tap(&mut h, "Allow agents to request sessions");
+    tap(&mut h, "Allow agent requests");
     h.run_steps(4);
     assert_eq!(actions(&hs), [ServiceCommand::SetAgentAccess(true)]);
-    hs.update(|s| s.agents.access = Some(true));
+    hs.update(|s| {
+        s.agents.access = Some(true);
+        s.agents.control = Some(AgentControl {
+            op: AgentOp::SetAccess(true),
+            status: RequestStatus::Done(()),
+        });
+    });
     h.run_steps(4);
-    assert!(checked(&h, "Allow agents to request sessions"));
-    assert!(enabled(&h, "Pair a client"));
+    assert!(checked(&h, "Allow agent requests"));
+    // Remembered for the next start (ADR-0040).
+    assert!(h.state().settings().agent_access);
+    // Pairing file being written (the unattended access state is not read
+    // yet in this test, so the app does not ask for it).
+    h.get_by_label("Setting up…");
+
+    tap(&mut h, "Allow agent requests");
+    h.run_steps(4);
+    assert!(!h.state().settings().agent_access);
 
     // Unknown state (not read yet): the switch waits.
     hs.update(|s| s.agents.access = None);
     h.run_steps(4);
     assert!(
-        h.get_by_label("Allow agents to request sessions")
+        h.get_by_label("Allow agent requests")
             .accesskit_node()
             .is_disabled()
     );
 }
 
-#[test]
-fn pairing_writes_the_file_and_never_shows_the_credential() {
+/// Catalog with agent access on and the unattended access read (none).
+fn access_on() -> ServiceState {
     let mut s = catalog();
     s.agents.access = Some(true);
-    let (app, hs) = app(s);
-    let mut h = harness(app);
-    goto(&mut h, Section::Agents);
-    click(&mut h, "Pair a client");
-    assert!(h.state().dialog_open());
-    h.get_by_label("Pair an agent client");
-    h.get_by_label_contains("it gives no access to any VM");
-    click(&mut h, "Write pairing file");
-    assert_eq!(actions(&hs), [ServiceCommand::CreatePairing]);
-    h.get_by_label("Waiting for the supervisor…");
-    let path = std::path::PathBuf::from(r"C:\Users\u\AppData\Local\LightVM\pairing\pairing.json");
-    hs.update(|s| {
-        s.agents.pairing = RequestStatus::Done(lightvm_desktop::pairing::PairingFile {
-            path: path.clone(),
-            expires_at: at(600),
-        });
-    });
-    h.run_steps(4);
-    h.get_by_label("Pairing file ready");
-    h.get_by_label_contains(r"pairing\pairing.json, readable only by your user account");
-    h.get_by_label_contains("valid until 09:22:00 UTC (10 min left)");
-    click(&mut h, "Done");
-    assert!(!h.state().dialog_open());
-    h.get_by_label_contains("Pairing file ready until 09:22:00 UTC");
+    s.agents.standing.loaded = true;
+    s
+}
+
+fn pairing_file(expires_at: lightvm_proto::UtcTimestamp) -> RequestStatus<PairingFile> {
+    RequestStatus::Done(PairingFile {
+        path: r"C:\Users\u\AppData\Local\LightVM\pairing\pairing.json".into(),
+        expires_at,
+    })
 }
 
 #[test]
-fn request_is_approved_with_the_code_one_vm_and_the_chosen_limits() {
+fn pairing_file_is_written_and_renewed_while_access_is_on() {
+    let (app, hs) = app(access_on());
+    let mut h = harness(app);
+    // No pairing yet: written at once, once (the request is pending).
+    assert_eq!(hs.pairings(), 1);
+    h.run_steps(4);
+    assert_eq!(hs.pairings(), 1);
+    goto(&mut h, Section::Agents);
+    h.get_by_label("Setting up…");
+    assert!(h.query_by_label("Pair a client").is_none());
+
+    // Written, valid 10 minutes: nothing more, the status says so; the
+    // credential itself is never shown.
+    hs.update(|s| s.agents.pairing = pairing_file(at(600)));
+    h.run_steps(4);
+    assert_eq!(hs.pairings(), 1);
+    h.get_by_label("Agents can connect");
+    assert_eq!(common::text_fields(&h), 0);
+
+    // Less than 5 minutes left: renewed.
+    hs.update(|s| s.agents.pairing = pairing_file(at(299)));
+    h.run_steps(4);
+    assert_eq!(hs.pairings(), 2);
+
+    // Failed: the reason, and no new attempt before the retry interval.
+    hs.update(|s| {
+        s.agents.pairing =
+            RequestStatus::Failed(lightvm_desktop::service::Failure::new("disk full"))
+    });
+    h.run_steps(4);
+    assert_eq!(hs.pairings(), 2);
+    h.get_by_label_contains("Connection setup failed: disk full.");
+    h.state_mut().set_pairing_retry(std::time::Duration::ZERO);
+    h.run_steps(1);
+    assert_eq!(hs.pairings(), 3, "retried after the interval");
+
+    // Agent access off: nothing written.
+    hs.update(|s| {
+        s.agents.access = Some(false);
+        s.agents.pairing = RequestStatus::Idle;
+    });
+    h.run_steps(4);
+    assert_eq!(hs.pairings(), 3);
+    h.get_by_label("Agents cannot connect.");
+}
+
+#[test]
+fn no_pairing_before_the_unattended_access_is_read() {
+    let mut s = access_on();
+    s.agents.standing.loaded = false;
+    let (app, hs) = app(s);
+    let mut h = harness(app);
+    h.run_steps(4);
+    assert_eq!(hs.pairings(), 0, "its pairing file could be replaced");
+    hs.update(|s| s.agents.standing.loaded = true);
+    h.run_steps(4);
+    assert_eq!(hs.pairings(), 1);
+}
+
+#[test]
+fn remembered_access_is_turned_on_again_once_per_connection() {
+    let mut s = catalog();
+    s.agents.access = None;
+    let (mut a, hs) = app(s);
+    a.set_settings(
+        UiSettings {
+            agent_access: true,
+            ..UiSettings::default()
+        },
+        None,
+        None,
+    );
+    let mut h = harness(a);
+    let turned_on = |hs: &common::Handles| {
+        hs.sent()
+            .iter()
+            .filter(|c| **c == ServiceCommand::SetAgentAccess(true))
+            .count()
+    };
+    // Not read yet: nothing.
+    assert_eq!(turned_on(&hs), 0);
+    // Read off (supervisor start): turned on once, even if it stays off.
+    hs.update(|s| s.agents.access = Some(false));
+    h.run_steps(4);
+    assert_eq!(turned_on(&hs), 1);
+    h.run_steps(4);
+    assert_eq!(turned_on(&hs), 1);
+    // Reconnection: once more.
+    hs.update(|s| s.connected = false);
+    h.run_steps(4);
+    hs.update(|s| s.connected = true);
+    h.run_steps(4);
+    assert_eq!(turned_on(&hs), 2);
+    assert!(
+        hs.sent()
+            .iter()
+            .all(|c| *c != ServiceCommand::SetAgentAccess(false))
+    );
+
+    // Not left on by the user: never turned on.
+    let mut s = catalog();
+    s.agents.access = Some(false);
+    let (a, hs) = app(s);
+    let mut h = harness(a);
+    h.run_steps(4);
+    assert_eq!(turned_on(&hs), 0);
+}
+
+#[test]
+fn emergency_stop_turns_the_remembered_access_off() {
+    let dir = std::env::temp_dir().join(format!("lightvm-agent-access-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("settings.json");
+    let (mut a, hs) = app(with_session(SessionState::Active, false));
+    a.set_settings(
+        UiSettings {
+            agent_access: true,
+            ..UiSettings::default()
+        },
+        Some(file.clone()),
+        None,
+    );
+    let mut h = harness(a);
+    click(&mut h, BANNER_STOP);
+    assert!(actions(&hs).contains(&ServiceCommand::EmergencyStop));
+    assert!(!h.state().settings().agent_access);
+    assert!(!UiSettings::load(&file).0.agent_access, "saved");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn request_is_approved_with_one_vm_and_the_chosen_limits() {
     let (app, hs) = app(with_request(true));
     let mut h = harness(app);
-    // Indicator on the Dashboard: the request and its code.
-    h.get_by_label_contains("asks for a session \u{b7} code 482-913");
-    click(&mut h, "Review the session requests");
+    // The one-click dialog on the Dashboard; Customize… opens the full form
+    // on the AI Workspace.
+    assert_eq!(h.state().quick_approval(), Some(3));
+    click(&mut h, "Customize…");
     assert_eq!(h.state().section(), Section::Agents);
-    // The request: client, purpose as text, what it asks for, code large.
+    assert_eq!(h.state().reviewing(), Some(3));
+    assert_eq!(h.state().quick_approval(), None);
+    assert!(!h.state().dialog_open());
+    // The request: client, purpose as text, what it asks for; no code.
     h.get_by_label(CLIENT);
     h.get_by_label("Check that the text editor saves a file in the home folder");
     h.get_by_label_contains("Asks for lab:");
-    h.get_by_label("Verification code 482-913");
     h.get_by_label("expires in 4:12");
+    assert!(h.query_by_label_contains("482-913").is_none());
 
-    click(&mut h, &format!("Review the request of {CLIENT}"));
-    assert_eq!(h.state().reviewing(), Some(3));
     let approve = format!("Approve the session of {CLIENT}");
-    // The VM asked for is preselected; the code is not confirmed yet.
-    assert!(!enabled(&h, &approve));
+    // The VM asked for is preselected: ready at once.
+    assert!(enabled(&h, &approve));
     assert!(checked(&h, "lab"));
     assert!(!checked(&h, "ubuntu-dev"));
     // Requested: screen and input yes, reset not (it can lose work).
-    assert!(checked(&h, "See the screen (screenshots)"));
-    assert!(checked(
-        &h,
-        "Type and use the mouse, only while it has keyboard and mouse control"
-    ));
+    assert!(checked(&h, "Take screenshots"));
+    assert!(checked(&h, "Use keyboard and mouse"));
     assert!(!checked(&h, "Reset the VM"));
-    assert!(!checked(&h, "Stop or force-stop the VM"));
+    assert!(!checked(&h, "Stop the VM"));
     assert_eq!(
         h.query_all_by_label("Can lose unsaved work").count(),
         3,
@@ -225,15 +357,12 @@ fn request_is_approved_with_the_code_one_vm_and_the_chosen_limits() {
     // Choices: other VM, reset too, input now, 4 hours, small limits, 5 s.
     tap(&mut h, "ubuntu-dev");
     tap(&mut h, "Reset the VM");
-    tap(&mut h, "Give keyboard and mouse to the agent now");
+    tap(&mut h, "Give control now");
     tap(&mut h, "4 hours");
     tap(&mut h, "Small");
     tap(&mut h, "5 s");
     h.run_steps(4);
     h.get_by_label("1,000 operations, 20,000 input events, 200 screenshots");
-    assert!(!enabled(&h, &approve), "code not confirmed");
-    tap(&mut h, "The agent shows the code 482-913");
-    h.run_steps(4);
     assert!(enabled(&h, &approve));
     click(&mut h, &approve);
     let expected = SessionApproval {
@@ -260,7 +389,7 @@ fn request_is_approved_with_the_code_one_vm_and_the_chosen_limits() {
             approval: expected,
         }]
     );
-    h.get_by_label("Waiting for the supervisor…");
+    h.get_by_label("Working…");
     assert!(!enabled(&h, &approve));
 
     // Refused (another session): the form stays, with the reason.
@@ -274,7 +403,7 @@ fn request_is_approved_with_the_code_one_vm_and_the_chosen_limits() {
         });
     });
     h.run_steps(4);
-    h.get_by_label("Another agent session is active: only one at a time. End it first.");
+    h.get_by_label("Another agent session is active. End it first.");
     assert!(enabled(&h, &approve));
 
     // Approved: the form closes, the session is listed.
@@ -321,17 +450,16 @@ fn network_endpoints_are_granted_only_when_ticked() {
     ];
     let (a1, hs) = app(s);
     let mut h = harness(a1);
-    goto(&mut h, Section::Agents);
-    h.get_by_label_contains("Network endpoints asked for: sql.lan.");
-    click(&mut h, &format!("Review the request of {CLIENT}"));
-    let sql = "sql.lan \u{2192} sqlserver.corp.example:1433 (inside the guest 10.0.2.100:1433)";
-    let wcf = "wcf \u{2192} 127.0.0.1:8733 (inside the guest 10.0.2.101:8733)";
+    // The one-click approval never grants endpoints: it says so.
+    h.get_by_label("Not included: reset the VM; network endpoints sql.lan.");
+    click(&mut h, "Customize…");
+    h.get_by_label_contains("Network: sql.lan.");
+    let sql = "sql.lan \u{2192} sqlserver.corp.example:1433";
+    let wcf = "wcf \u{2192} 127.0.0.1:8733";
     assert!(!checked(&h, sql), "never ticked by default");
     assert!(!checked(&h, wcf));
     tap(&mut h, sql);
-    h.get_by_label("An allowed endpoint receives whatever the guest sends to it.");
-    tap(&mut h, "The agent shows the code 482-913");
-    h.run_steps(4);
+    h.get_by_label("Ticked endpoints receive whatever the guest sends.");
     click(&mut h, &format!("Approve the session of {CLIENT}"));
     let sent: Vec<SessionApproval> = actions(&hs)
         .into_iter()
@@ -356,11 +484,10 @@ fn network_endpoints_are_granted_only_when_ticked() {
     }];
     let (a2, _hs) = app(s);
     let mut h = harness(a2);
-    goto(&mut h, Section::Agents);
-    click(&mut h, &format!("Review the request of {CLIENT}"));
-    h.get_by_label_contains("This VM is running with NAT networking");
+    click(&mut h, "Customize…");
+    h.get_by_label_contains("agents cannot use its NAT network");
     tap(&mut h, "ubuntu-dev");
-    h.get_by_label_contains("This VM has no network endpoints");
+    h.get_by_label("No endpoints in the VM settings: offline.");
 }
 
 #[test]
@@ -368,6 +495,9 @@ fn request_can_be_denied_from_the_card_and_from_the_form() {
     let (app, hs) = app(with_request(true));
     let mut h = harness(app);
     goto(&mut h, Section::Agents);
+    // Put off the one-click dialog: the request stays on the page.
+    click(&mut h, "Later");
+    assert_eq!(h.state().quick_approval(), None);
     click(&mut h, &format!("Deny the request of {CLIENT}"));
     assert_eq!(actions(&hs), [ServiceCommand::DenySession(3)]);
     hs.clear();
@@ -385,7 +515,8 @@ fn request_can_be_denied_from_the_card_and_from_the_form() {
 fn session_can_be_paused_resumed_and_revoked_with_confirmation() {
     let (app, hs) = app(with_session(SessionState::Active, false));
     let mut h = harness(app);
-    let banner = "Agent session active on lab \u{b7} claude-desktop \u{b7} keyboard and mouse: you \u{b7} 52 min left";
+    let banner =
+        "Agent session active on lab \u{b7} claude-desktop \u{b7} control: you \u{b7} 52 min left";
     h.get_by_label(banner);
     click(&mut h, "Pause the agent session");
     assert_eq!(actions(&hs), [ServiceCommand::PauseSession(session_id(1))]);
@@ -431,7 +562,7 @@ fn session_can_be_paused_resumed_and_revoked_with_confirmation() {
     click(&mut h, &format!("Revoke the session of {CLIENT}"));
     click(&mut h, "Revoke session");
     assert_eq!(actions(&hs), [ServiceCommand::RevokeSession(session_id(1))]);
-    h.get_by_label("Waiting for the supervisor…");
+    h.get_by_label("Working…");
     hs.update(|s| {
         s.agents.control = Some(AgentControl {
             op: AgentOp::Revoke(session_id(1)),
@@ -463,7 +594,7 @@ fn indicator_is_on_every_page_with_the_emergency_stop() {
     app.set_supervisor(fake);
     app.set_fixed_time(Some(common::now()));
     let mut h = harness(app);
-    let banner = "Agent session active on lab \u{b7} claude-desktop \u{b7} keyboard and mouse: agent \u{b7} 52 min left";
+    let banner = "Agent session active on lab \u{b7} claude-desktop \u{b7} control: agent \u{b7} 52 min left";
     for s in [
         Section::Dashboard,
         Section::Console,
@@ -649,7 +780,7 @@ fn session_page_shows_objective_limits_and_events() {
     h.get_by_label("Session \u{b7} claude-desktop");
     h.get_by_label("Agent session on lab");
     h.get_by_label("Check that the text editor saves a file in the home folder");
-    h.get_by_label("See the screen (screenshots)");
+    h.get_by_label("Take screenshots");
     h.get_by_label("From 2026-10-11 09:04 UTC to 2026-10-11 10:04 UTC");
     h.get_by_label("09:04:00 UTC");
     h.get_by_label("Session started");
@@ -666,5 +797,212 @@ fn agents_page_without_supervisor_explains_why() {
     let mut app = LightVmApp::new(false);
     app.set_section(Section::Agents);
     let h = harness(app);
-    h.get_by_label("Agent sessions are not available: the supervisor is not running.");
+    h.get_by_label("Supervisor not running.");
+}
+
+const ALLOW_TITLE: &str = "Allow \u{201c}claude-desktop\u{201d} to use a VM?";
+
+/// The approval the one-click Allow sends for `session_request` on `vm`:
+/// list, status, screen and input (reset can lose work), keyboard and
+/// mouse handed over, the default duration, limits and lease.
+fn safe_approval(vm: lightvm_proto::VmId) -> SessionApproval {
+    SessionApproval {
+        tools: Default::default(),
+        vm_id: vm,
+        capabilities: [
+            Capability::VmList,
+            Capability::VmStatus,
+            Capability::VmScreenshot,
+            Capability::VmInput,
+        ]
+        .into(),
+        duration_s: 3600,
+        quotas: None,
+        lease_ms: None,
+        give_input: true,
+        network_endpoints: Vec::new(),
+    }
+}
+
+#[test]
+fn new_request_is_allowed_in_one_click_from_the_dashboard() {
+    let (app, hs) = app(catalog());
+    let mut h = harness(app);
+    assert_eq!(h.state().quick_approval(), None);
+    // A request arrives while the user is on the Dashboard.
+    hs.update(|s| {
+        s.agents.access = Some(true);
+        s.agents.requests = vec![session_request(3, CLIENT)];
+    });
+    h.run_steps(4);
+    assert_eq!(h.state().section(), Section::Dashboard);
+    assert_eq!(h.state().quick_approval(), Some(3));
+    assert!(h.state().dialog_open());
+    h.get_by_label(ALLOW_TITLE);
+    h.get_by_label("Check that the text editor saves a file in the home folder");
+    h.get_by_label("VM: lab");
+    h.get_by_label("\u{2022} Take screenshots");
+    h.get_by_label("\u{2022} Use keyboard and mouse");
+    h.get_by_label_contains("It gets keyboard and mouse now.");
+    h.get_by_label("Not included: reset the VM.");
+    // No code to compare, no text field.
+    assert!(h.query_by_label_contains("482-913").is_none());
+    assert_eq!(common::text_fields(&h), 0);
+
+    click(&mut h, "Allow");
+    assert_eq!(
+        actions(&hs),
+        [ServiceCommand::ApproveSession {
+            request_id: 3,
+            approval: safe_approval(vm_id(1)),
+        }]
+    );
+    h.get_by_label("Working…");
+    assert!(!enabled(&h, "Allow"));
+
+    // Refused: the reason in the dialog, Allow again possible.
+    hs.update(|s| {
+        s.agents.approval = Some(Approval {
+            request_id: 3,
+            status: RequestStatus::Failed(lightvm_desktop::service::Failure::coded(
+                lightvm_proto::ErrorCode::ResourceLimit,
+                "one live session",
+            )),
+        });
+    });
+    h.run_steps(4);
+    h.get_by_label("Another agent session is active. End it first.");
+    assert!(enabled(&h, "Allow"));
+
+    // Approved: the request goes, the dialog with it.
+    hs.update(|s| {
+        s.agents.approval = Some(Approval {
+            request_id: 3,
+            status: RequestStatus::Done(session_id(1)),
+        });
+        s.agents.requests.clear();
+        s.agents.sessions = vec![session(1, 1, CLIENT, SessionState::Active, true)];
+    });
+    h.run_steps(4);
+    assert_eq!(h.state().quick_approval(), None);
+    assert!(h.query_by_label(ALLOW_TITLE).is_none());
+}
+
+#[test]
+fn failed_allow_of_a_request_gone_meanwhile_is_explained() {
+    let (app, hs) = app(with_request(true));
+    let mut h = harness(app);
+    click(&mut h, "Allow");
+    hs.update(|s| {
+        s.agents.requests.clear();
+        s.agents.approval = Some(Approval {
+            request_id: 3,
+            status: RequestStatus::Failed(lightvm_desktop::service::Failure::coded(
+                lightvm_proto::ErrorCode::NotFound,
+                "gone",
+            )),
+        });
+    });
+    h.run_steps(4);
+    h.get_by_label("The session was not allowed");
+    h.get_by_label_contains("The request is no longer waiting");
+    click(&mut h, "Close");
+    assert_eq!(h.state().quick_approval(), None);
+    assert!(!h.state().dialog_open());
+}
+
+#[test]
+fn deny_from_the_dialog_and_one_request_at_a_time() {
+    let mut s = with_request(true);
+    let mut second = session_request(4, "other-agent");
+    second.requested_at = at(-10);
+    s.agents.requests.push(second);
+    let (app, hs) = app(s);
+    let mut h = harness(app);
+    // Oldest first.
+    h.get_by_label(ALLOW_TITLE);
+    click(&mut h, "Deny");
+    assert_eq!(actions(&hs), [ServiceCommand::DenySession(3)]);
+    // Still listed until the supervisor confirms: the dialog moves on.
+    assert_eq!(h.state().quick_approval(), Some(4));
+    h.get_by_label("Allow \u{201c}other-agent\u{201d} to use a VM?");
+    hs.clear();
+    click(&mut h, "Later");
+    assert_eq!(h.state().quick_approval(), None);
+    assert!(actions(&hs).is_empty(), "Later sends nothing");
+    // The indicator still says a request waits, without a code.
+    h.get_by_label("Agent \u{201c}claude-desktop\u{201d} asks for a session (and 1 more)");
+    // From the AI Workspace the dialog comes back on request.
+    goto(&mut h, Section::Agents);
+    assert_eq!(h.state().quick_approval(), None);
+    click(&mut h, "Allow the request of other-agent");
+    assert_eq!(h.state().quick_approval(), Some(4));
+    click(&mut h, "Allow");
+    assert!(matches!(
+        actions(&hs).as_slice(),
+        [ServiceCommand::ApproveSession { request_id: 4, .. }]
+    ));
+}
+
+#[test]
+fn ambiguous_vm_must_be_chosen() {
+    let mut s = with_request(true);
+    s.agents.requests[0].requested_vms = Vec::new();
+    let (mut a, hs) = app(s);
+    a.set_section(Section::Agents);
+    let mut h = harness(a);
+    h.get_by_label("Choose a VM:");
+    assert!(!enabled(&h, "Allow"));
+    tap(&mut h, "ubuntu-dev");
+    h.run_steps(2);
+    assert!(enabled(&h, "Allow"));
+    click(&mut h, "Allow");
+    assert_eq!(
+        actions(&hs),
+        [ServiceCommand::ApproveSession {
+            request_id: 3,
+            approval: safe_approval(vm_id(2)),
+        }]
+    );
+
+    // Two known VMs asked for: only those are offered.
+    let mut s = with_request(true);
+    s.vms.push(vm(3, "win11", VmState::Stopped));
+    s.agents.requests[0].requested_vms = vec![vm_id(1), vm_id(3)];
+    let (mut a, _hs) = app(s);
+    a.set_section(Section::Agents);
+    let h = harness(a);
+    h.get_by_label("win11");
+    assert!(h.query_by_label("ubuntu-dev").is_none());
+
+    // A single VM in the catalog: preselected.
+    let mut s = with_request(true);
+    s.vms.truncate(1);
+    s.agents.requests[0].requested_vms = Vec::new();
+    let (a, _hs) = app(s);
+    let h = harness(a);
+    h.get_by_label("VM: lab");
+    assert!(enabled(&h, "Allow"));
+}
+
+#[test]
+fn no_dialog_over_another_dialog_or_while_closing() {
+    let (app, hs) = app(with_session(SessionState::Active, false));
+    let mut h = harness(app);
+    goto(&mut h, Section::Agents);
+    click(&mut h, &format!("Revoke the session of {CLIENT}"));
+    assert!(h.state().dialog_open());
+    hs.update(|s| s.agents.requests = vec![session_request(3, "other-agent")]);
+    h.run_steps(4);
+    assert_eq!(h.state().quick_approval(), None);
+    click(&mut h, "Cancel");
+    h.run_steps(2);
+    assert_eq!(h.state().quick_approval(), Some(3));
+    // The Emergency Stop stays reachable above it.
+    button(&h, "Emergency Stop: stop all VMs and agent sessions now");
+
+    // Supervisor disconnected: nothing to decide.
+    hs.update(|s| s.connected = false);
+    h.run_steps(4);
+    assert_eq!(h.state().quick_approval(), None);
 }

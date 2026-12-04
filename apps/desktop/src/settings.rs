@@ -81,10 +81,10 @@ impl RenderingPreference {
     /// Label shown in Settings.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Automatic => "Automatic: glow, then wgpu, then WARP (default)",
+            Self::Automatic => "Automatic (default)",
             Self::Glow => "glow (OpenGL) first",
-            Self::Wgpu => "wgpu (DX12/Vulkan) first: uses more memory",
-            Self::Warp => "Software only (WARP): slow, for sessions without a GPU",
+            Self::Wgpu => "wgpu (DX12/Vulkan) first: more memory",
+            Self::Warp => "Software only (WARP): slow, no GPU needed",
         }
     }
 }
@@ -112,6 +112,9 @@ pub struct UiSettings {
     pub theme: crate::UiTheme,
     /// Keyboard layout configured in the guests (console).
     pub keyboard_layout: crate::keymap::KeyboardLayout,
+    /// Agent access left on by the user: turned on again after each
+    /// supervisor start, off after an Emergency Stop (ADR-0040).
+    pub agent_access: bool,
 }
 
 impl Default for UiSettings {
@@ -124,6 +127,7 @@ impl Default for UiSettings {
             qemu_dir: None,
             theme: crate::UiTheme::Dark,
             keyboard_layout: crate::keymap::KeyboardLayout::Us,
+            agent_access: false,
         }
     }
 }
@@ -346,7 +350,7 @@ pub fn supervisor_ui(
         theme::notice(
             ui,
             &format!(
-                "In use from the command line: catalog {}, QEMU {}. The choices below apply to starts without --catalog.",
+                "From the command line: catalog {}, QEMU {}. Choices below apply without --catalog.",
                 catalog.display(),
                 display_path(qemu.as_deref(), "none")
             ),
@@ -354,60 +358,55 @@ pub fn supervisor_ui(
         );
     }
     theme::divider(ui);
-    theme::row(
-        ui,
-        "VM catalog",
-        Some("Configurations and disks of the virtual machines."),
-        |ui| {
-            theme::path_value(
-                ui,
-                &display_path(s.effective_catalog().as_deref(), "cannot be determined"),
+    theme::row(ui, "VM catalog", Some("Where VMs are stored."), |ui| {
+        theme::path_value(
+            ui,
+            &display_path(s.effective_catalog().as_deref(), "cannot be determined"),
+        );
+        ui.horizontal(|ui| {
+            let r = ui.add_enabled(state.folder_picker, egui::Button::new("Browse…"));
+            theme::accessible_name(&r, WidgetType::Button, "Choose the catalog folder");
+            if r.clicked() {
+                action = Some(SupervisorAction::ChooseCatalog);
+            }
+            let r = ui.add_enabled(s.catalog.is_some(), theme::subtle("Default"));
+            theme::accessible_name(&r, WidgetType::Button, "Go back to the default catalog");
+            if r.clicked() {
+                action = Some(SupervisorAction::DefaultCatalog);
+            }
+            let r = ui.add_enabled(
+                state.move_catalog.is_ok() && !state.in_progress,
+                egui::Button::new("Move catalog…"),
             );
-            ui.horizontal(|ui| {
-                let r = ui.add_enabled(state.folder_picker, egui::Button::new("Browse…"));
-                theme::accessible_name(&r, WidgetType::Button, "Choose the catalog folder");
-                if r.clicked() {
-                    action = Some(SupervisorAction::ChooseCatalog);
-                }
-                let r = ui.add_enabled(s.catalog.is_some(), theme::subtle("Default"));
-                theme::accessible_name(&r, WidgetType::Button, "Go back to the default catalog");
-                if r.clicked() {
-                    action = Some(SupervisorAction::DefaultCatalog);
-                }
-                let r = ui.add_enabled(
-                    state.move_catalog.is_ok() && !state.in_progress,
-                    egui::Button::new("Move catalog…"),
-                );
-                theme::accessible_name(
-                    &r,
-                    WidgetType::Button,
-                    "Move the catalog and its VMs to another folder",
-                );
-                let r = match &state.move_catalog {
-                    Err(why) => r.on_disabled_hover_text(why.as_str()),
-                    Ok(()) => r,
-                };
-                if r.clicked() {
-                    action = Some(SupervisorAction::MoveCatalog);
-                }
-            });
-            ui.add_space(2.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(
-                        "Browse… and Default only change the folder LightVM uses: the VMs already in the catalog are not moved and stay in the old folder. Move catalog… takes them along.",
-                    )
-                    .color(theme::Palette::of(ui).text_weak),
+            theme::accessible_name(
+                &r,
+                WidgetType::Button,
+                "Move the catalog and its VMs to another folder",
+            );
+            let r = match &state.move_catalog {
+                Err(why) => r.on_disabled_hover_text(why.as_str()),
+                Ok(()) => r,
+            };
+            if r.clicked() {
+                action = Some(SupervisorAction::MoveCatalog);
+            }
+        });
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "Browse and Default do not move existing VMs; Move catalog does.",
                 )
-                .wrap(),
-            );
-        },
-    );
+                .color(theme::Palette::of(ui).text_weak),
+            )
+            .wrap(),
+        );
+    });
     theme::divider(ui);
     theme::row(
         ui,
         "QEMU distribution",
-        Some("Approved qemu-system and qemu-img; the supervisor verifies their hashes."),
+        Some("Folder with qemu-system and qemu-img."),
         |ui| {
             match s.qemu_dir.as_deref() {
                 Some(d) => {
@@ -448,7 +447,7 @@ pub fn supervisor_ui(
         ui.add_space(4.0);
         theme::notice(
             ui,
-            "Folder picker not available on this platform: use --catalog and --qemu-dir.",
+            "No folder picker here: use --catalog and --qemu-dir.",
             Tone::Neutral,
         );
     }
@@ -463,10 +462,10 @@ pub fn supervisor_ui(
     if state.running && state.running_vms > 0 {
         ui.add_space(4.0);
         let text = if state.running_vms == 1 {
-            "Restart or stop shuts down the running VM (controlled stop).".to_owned()
+            "Restart or stop shuts down the running VM.".to_owned()
         } else {
             format!(
-                "Restart or stop shuts down the {} running VMs (controlled stop).",
+                "Restart or stop shuts down the {} running VMs.",
                 state.running_vms
             )
         };
@@ -475,7 +474,7 @@ pub fn supervisor_ui(
     theme::divider(ui);
     ui.horizontal(|ui| {
         let text = if state.running {
-            "Apply and restart the supervisor"
+            "Apply and restart"
         } else {
             "Start the supervisor"
         };
@@ -538,7 +537,7 @@ impl UiSettings {
                     ui_loss_policy: ParentLossPolicy::default(),
                     ..i
                 },
-                Some("\"keep the VMs running\" is not available without reconnection: using \"terminate the VMs immediately\"".into()),
+                Some("\"keep the VMs running\" is not available: using \"terminate the VMs immediately\"".into()),
             ),
             Ok(i) => match i.ui_loss_policy.validate() {
                 Ok(_) => (i, None),
@@ -589,14 +588,6 @@ pub fn describe_policy(p: ParentLossPolicy) -> String {
 /// changed the choice. Only radio buttons and a menu: no text field.
 pub fn policy_ui(ui: &mut egui::Ui, p: &mut ParentLossPolicy) -> bool {
     let before = *p;
-    let colours = theme::Palette::of(ui);
-    ui.label(
-        egui::RichText::new(
-            "Crash or forced termination of the window: what to do with the running VMs.",
-        )
-        .color(colours.text_weak),
-    );
-    ui.add_space(4.0);
     let wait = match *p {
         ParentLossPolicy::ShutdownVms { powerdown_s } => powerdown_s,
         _ => DEFAULT_WAIT_S,
@@ -639,11 +630,8 @@ pub fn policy_ui(ui: &mut egui::Ui, p: &mut ParentLossPolicy) -> bool {
             KEEP_VMS_AVAILABLE,
             egui::RadioButton::new(
                 *p == ParentLossPolicy::KeepVms,
-                "Keep the VMs running (requires UI reconnection, not available yet)",
+                "Keep the VMs running (not available yet)",
             ),
-        )
-        .on_disabled_hover_text(
-            "Without reconnection no UI could control those VMs any more (ADR-0015 part B).",
         )
         .clicked()
     {
@@ -658,9 +646,9 @@ pub fn host_ui(ui: &mut egui::Ui, host: Option<lightvm_proto::HostCapacity>, con
     let colours = theme::Palette::of(ui);
     let Some(h) = host else {
         let text = if connected {
-            "Not reported by the supervisor: the limits are checked when a VM is created or started."
+            "Not reported: limits are checked at create or start."
         } else {
-            "Available when the supervisor is connected."
+            "Shown when the supervisor is connected."
         };
         ui.label(egui::RichText::new(text).color(colours.text_weak));
         return;
@@ -725,19 +713,16 @@ pub fn host_ui(ui: &mut egui::Ui, host: Option<lightvm_proto::HostCapacity>, con
 /// Features of this version, stated plainly. Read only: none of them can be
 /// enabled from the UI.
 pub const SECURITY_FACTS: [(&str, &str); 3] = [
-    ("Network", "Offline only: VMs have no network adapter."),
-    (
-        "Clipboard",
-        "Not shared: nothing is copied between host and guest.",
-    ),
+    ("Network", "Offline: VMs have no network adapter."),
+    ("Clipboard", "Not shared with the host."),
     (
         "Shared folders",
-        "Not available: files reach the guest only as read-only data ISOs.",
+        "Files reach the guest only as read-only ISOs.",
     ),
 ];
 
 /// What agents can do, stated plainly (managed on the AI Workspace page).
-pub const AGENT_SESSIONS_FACT: &str = "Only after you approve a request on the AI Workspace page, for one VM and a limited time. Agent access is off every time LightVM starts.";
+pub const AGENT_SESSIONS_FACT: &str = "Only after you approve, for one VM and a limited time.";
 
 /// Unattended access as the Security card states it: the live grant's VM
 /// name and the grant, or none.
@@ -753,11 +738,6 @@ pub struct UnattendedSummary<'a> {
 /// (standing grant, ADR-0039), if any.
 pub fn security_ui(ui: &mut egui::Ui, unattended: Option<UnattendedSummary<'_>>) {
     let colours = theme::Palette::of(ui);
-    ui.label(
-        egui::RichText::new("Fixed in this version: these features cannot be turned on.")
-            .color(colours.text_weak),
-    );
-    ui.add_space(4.0);
     for (i, (k, v)) in SECURITY_FACTS.iter().enumerate() {
         if i > 0 {
             theme::divider(ui);
@@ -784,19 +764,18 @@ pub fn security_ui(ui: &mut egui::Ui, unattended: Option<UnattendedSummary<'_>>)
         ui.horizontal_wrapped(|ui| {
             let text = match unattended {
                 Some(u) => {
-                    let suspended =
-                        u.grant.state == lightvm_proto::StandingGrantState::Suspended;
+                    let suspended = u.grant.state == lightvm_proto::StandingGrantState::Suspended;
                     if suspended {
                         theme::pill(ui, "Suspended", Tone::Warning);
                     } else {
                         theme::pill(ui, "Active", Tone::Warning);
                     }
                     format!(
-                        "On {} until {}: its agent's sessions are approved without asking you{}. Review or revoke it on the AI Workspace page, Unattended access; the Emergency Stop revokes it too.",
+                        "On {} until {}: its agent's sessions are approved without asking you{}.",
                         u.vm_name,
                         crate::baselines::format_time(u.grant.expires_at),
                         if suspended {
-                            " (suspended: the VM configuration changed, confirm it again to resume)"
+                            " (suspended: VM configuration changed)"
                         } else {
                             ""
                         }
@@ -804,7 +783,7 @@ pub fn security_ui(ui: &mut egui::Ui, unattended: Option<UnattendedSummary<'_>>)
                 }
                 None => {
                     theme::pill(ui, "Off", Tone::Neutral);
-                    "Off: every agent session needs your approval. It can be created for one VM, for at most 7 days, on the AI Workspace page, Unattended access.".to_owned()
+                    "Off: every agent session needs your approval.".to_owned()
                 }
             };
             ui.add(egui::Label::new(egui::RichText::new(text).color(colours.text)).wrap());
@@ -819,7 +798,7 @@ pub fn console_ui(ui: &mut egui::Ui, layout: &mut crate::keymap::KeyboardLayout)
     theme::row(
         ui,
         "Guest keyboard layout",
-        Some("Keys are sent by physical position: set the same layout inside the guest."),
+        Some("Use the same layout inside the guest."),
         |ui| {
             for l in crate::keymap::KeyboardLayout::ALL {
                 ui.radio_value(layout, l, l.description());
@@ -832,7 +811,7 @@ pub fn console_ui(ui: &mut egui::Ui, layout: &mut crate::keymap::KeyboardLayout)
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(format!(
-                "Click the console to capture keyboard and mouse; {} alone releases them. {}: full screen on or off. {}: leave the console (exit full screen, release keyboard and mouse). Neither reaches the guest.",
+                "{}: release input. {}: full screen. {}: leave the console.",
                 crate::console::RELEASE_CHORD,
                 crate::console::FULLSCREEN_CHORD,
                 crate::console::LEAVE_CHORD
@@ -856,7 +835,7 @@ pub fn rendering_ui(ui: &mut egui::Ui, p: &mut RenderingPreference, active: &str
     theme::row(
         ui,
         "Preferred backend",
-        Some("Applies from the next start; --renderer on the command line takes precedence."),
+        Some("Applies at next start; --renderer overrides it."),
         |ui| {
             for choice in RenderingPreference::ALL {
                 if ui.radio(*p == choice, choice.label()).clicked() {
@@ -1017,6 +996,7 @@ mod tests {
             qemu_dir: Some(PathBuf::from(r"D:\qemu")),
             theme: crate::UiTheme::Light,
             keyboard_layout: crate::keymap::KeyboardLayout::It,
+            agent_access: true,
         };
         i.save(&p).unwrap();
         assert_eq!(UiSettings::load(&p), (i, None));
@@ -1064,6 +1044,7 @@ mod tests {
             qemu_dir: Some(PathBuf::from(r"D:\qemu")),
             theme: crate::UiTheme::Light,
             keyboard_layout: crate::keymap::KeyboardLayout::Us,
+            agent_access: false,
         };
         let (i, err) = UiSettings::load_or_legacy(&p, &legacy);
         assert!(err.is_none(), "{err:?}");

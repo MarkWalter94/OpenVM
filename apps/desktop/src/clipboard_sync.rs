@@ -155,9 +155,7 @@ impl ClipboardSync {
                             self.enabled = false;
                         }
                         _ => {
-                            self.error = Some(
-                                "Clipboard text is unavailable or exceeds the channel limit".into(),
-                            );
+                            self.error = Some("Clipboard text unavailable or too long".into());
                             self.enabled = false;
                         }
                     }

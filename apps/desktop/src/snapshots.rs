@@ -21,7 +21,8 @@ use crate::service::{Failure, RequestStatus, SnapshotList, SnapshotOp, SnapshotR
 use crate::theme::{self, Tone};
 
 /// Description under the page title.
-pub const DESCRIPTION: &str = "Named points of the VM's disk, as in VMware: take one any time, revert to it, delete it, the others are kept. No memory is ever saved by a snapshot: reverting one restarts the guest from that disk state with a normal boot. A snapshot taken while the VM runs is like a power cut at that instant.";
+pub const DESCRIPTION: &str =
+    "Saved points of the VM's disk. Memory is not saved: reverting reboots the guest.";
 
 /// Elapsed time from which the duration of a long operation is shown.
 const SHOW_ELAPSED_AFTER: Duration = Duration::from_secs(5);
@@ -114,15 +115,15 @@ pub fn format_elapsed(d: Duration) -> String {
 pub fn blocked_reason(env: &SnapshotsEnv<'_>) -> Option<&'static str> {
     let v = env.vm;
     if !env.active {
-        Some("The supervisor is not connected")
+        Some("Supervisor not connected")
     } else if !env.available {
-        Some("Snapshots are not available: the supervisor has no QEMU disk image tool")
+        Some("Unavailable: the QEMU disk image tool is missing")
     } else if v.baselines.operation.as_ref().is_some_and(is_snapshot_op)
         && env.request.is_none_or(|r| !r.status.is_pending())
     {
-        Some("A snapshot operation is in progress on this VM")
+        Some("A snapshot operation is running on this VM")
     } else if env.any_pending {
-        Some("Another snapshot operation is in progress")
+        Some("Another snapshot operation is running")
     } else {
         None
     }
@@ -144,28 +145,23 @@ pub fn error_text(op: &SnapshotOp, f: &Failure) -> String {
     let msg = f.message.to_ascii_lowercase();
     match (code, f.reason()) {
         (ErrorCode::StateConflict, Some("snapshots_unavailable")) => {
-            format!(
-                "{what}: snapshots are not available for this VM now. {}.",
-                f.message
-            )
+            format!("{what}: snapshots unavailable now. {}.", f.message)
         }
-        (ErrorCode::StateConflict, _) if msg.contains("shut it down") => format!(
-            "{what}: the VM is running, it must be stopped. The Snapshots page offers to shut it down normally first (and to take a snapshot of the current state before it)."
-        ),
-        (ErrorCode::StateConflict, _) if msg.contains("emergency stop") => format!(
-            "{what}: cancelled by the Emergency Stop. Nothing was changed, the VM is as it was."
-        ),
-        (ErrorCode::StateConflict, _) if msg.contains("completed before the cancel") => format!(
-            "{what}: it was cancelled after the disk operation had already finished, so its result is kept. The snapshot is in the list."
-        ),
+        (ErrorCode::StateConflict, _) if msg.contains("shut it down") => {
+            format!("{what}: the VM must be stopped first.")
+        }
+        (ErrorCode::StateConflict, _) if msg.contains("emergency stop") => {
+            format!("{what}: cancelled by Emergency Stop. Nothing changed.")
+        }
+        (ErrorCode::StateConflict, _) if msg.contains("completed before the cancel") => {
+            "The cancel came too late: the operation completed.".to_owned()
+        }
         (ErrorCode::StateConflict, _) if f.details.contains_key("state") => {
-            format!(
-                "{what}: the VM is not in the state the operation needs. Stop it and try again."
-            )
+            format!("{what}: stop the VM and try again.")
         }
         (ErrorCode::StateConflict, _) => format!("{what}: {}.", f.message),
         (ErrorCode::VmBusy, _) => format!(
-            "{what}: the VM is busy (a start, a stop or another operation is in progress, or one of its disks is open in another program). Try again when it is free."
+            "{what}: the VM is busy (an operation is running or a disk is open elsewhere). Try again later."
         ),
         (ErrorCode::ResourceLimit, _) => match (
             detail("needed_bytes"),
@@ -173,14 +169,14 @@ pub fn error_text(op: &SnapshotOp, f: &Failure) -> String {
             detail("budget_gib"),
         ) {
             (needed, _, Some(budget)) => format!(
-                "{what}: it would exceed the VM's storage budget of {budget} GiB{}. Lower the VM's usage or raise the budget in Edit.",
+                "{what}: over the VM's {budget} GiB storage budget{}. Raise it in Edit.",
                 needed.map_or_else(String::new, |n| format!(
-                    " (it needs about {})",
+                    " (needs about {})",
                     format_bytes(n)
                 ))
             ),
             (Some(needed), Some(free), None) => format!(
-                "{what}: not enough free space on the catalog drive. It needs about {}, {} is free and LightVM keeps a reserve.",
+                "{what}: not enough free disk space. Needs about {}, {} free (LightVM keeps a reserve).",
                 format_bytes(needed),
                 format_bytes(free)
             ),
@@ -188,18 +184,18 @@ pub fn error_text(op: &SnapshotOp, f: &Failure) -> String {
         },
         (ErrorCode::InvalidArgument, _) => format!("{what}: {}.", f.message),
         (ErrorCode::Unsupported, _) => format!(
-            "{what}: this supervisor cannot handle snapshots (the QEMU disk image tool is missing). Check the QEMU folder in Settings."
+            "{what}: the QEMU disk image tool is missing. Check the QEMU folder in Settings."
         ),
-        (ErrorCode::NotFound, _) => format!("{what}: the VM or the snapshot no longer exists."),
+        (ErrorCode::NotFound, _) => format!("{what}: the VM or snapshot no longer exists."),
         (ErrorCode::InfrastructureError, _) => format!(
-            "{what}: the disk image tool or the host storage failed ({}). Nothing was changed.",
+            "{what}: disk tool or storage failed ({}). Nothing changed.",
             f.message
         ),
-        (ErrorCode::Unauthenticated, _) => format!(
-            "{what}: the connection to the supervisor was closed during the operation. Nothing was changed."
-        ),
+        (ErrorCode::Unauthenticated, _) => {
+            format!("{what}: the supervisor connection closed. Nothing changed.")
+        }
         (ErrorCode::PermissionDenied, _) => {
-            format!("{what}: this connection is not allowed to manage snapshots.")
+            format!("{what}: not allowed for this connection.")
         }
         _ => format!("{what}: {}.", f.message),
     }
@@ -288,15 +284,12 @@ pub fn snapshots_ui(ui: &mut egui::Ui, env: &SnapshotsEnv<'_>) -> Option<Snapsho
         let stop = theme::danger(ui, "Emergency Stop");
         if ui
             .add_enabled(env.active, stop)
-            .on_hover_text(
-                "Immediately terminates all VMs and cancels a running snapshot operation",
-            )
+            .on_hover_text("Stops all VMs now and cancels snapshot operations")
             .clicked()
         {
             choice = Some(SnapshotAction::EmergencyStop);
         }
-        let take_hover = blocked
-            .unwrap_or("Save the VM's disk state as a named snapshot, the VM off or running");
+        let take_hover = blocked.unwrap_or("Works with the VM off or running");
         if button(
             ui,
             blocked.is_none(),
@@ -337,14 +330,13 @@ pub fn snapshots_ui(ui: &mut egui::Ui, env: &SnapshotsEnv<'_>) -> Option<Snapsho
             .and_then(|l| l.tree.as_ref())
             .and_then(|t| t.current);
         egui::Grid::new("lightvm_snapshot_summary")
-            .num_columns(4)
+            .num_columns(3)
             .min_col_width(120.0)
             .spacing([24.0, 4.0])
             .show(ui, |ui| {
                 caption(ui, "VM state");
                 caption(ui, "You are here");
                 caption(ui, "Snapshots");
-                caption(ui, "Memory");
                 ui.end_row();
                 let (state, tone) = vm_state(v.state);
                 match v.baselines.operation {
@@ -358,39 +350,29 @@ pub fn snapshots_ui(ui: &mut egui::Ui, env: &SnapshotsEnv<'_>) -> Option<Snapsho
                         let l = name_of(env.list, id).unwrap_or("a snapshot");
                         ui.scope(|ui| {
                             ui.set_max_width(340.0);
-                            ui.add(
-                                egui::Label::new(format!(
-                                    "the state descends from \u{201c}{l}\u{201d}"
-                                ))
-                                .truncate(),
-                            )
-                            .on_hover_text(
-                                "The last snapshot taken or reverted to: the current disk state came from it",
-                            );
+                            ui.add(egui::Label::new(format!("\u{201c}{l}\u{201d}")).truncate())
+                                .on_hover_text("Last snapshot taken or reverted to");
                         });
                     }
                     None => {
-                        ui.label("\u{2014}")
-                            .on_hover_text("No snapshot was ever taken or reverted to on this VM");
+                        ui.label("\u{2014}");
                     }
                 };
                 if v.snapshots.count == 0 {
                     ui.label("None");
                 } else {
                     ui.label(format!(
-                        "{} \u{b7} {} of own files",
+                        "{} \u{b7} {}",
                         v.snapshots.count,
                         format_bytes(
-                            env.list
-                                .and_then(|l| l.tree.as_ref())
-                                .map_or(0, |t| t.snapshots.iter().map(|s| s.files_bytes).sum())
+                            env.list.and_then(|l| l.tree.as_ref()).map_or(0, |t| t
+                                .snapshots
+                                .iter()
+                                .map(|s| s.files_bytes)
+                                .sum())
                         )
                     ));
                 }
-                ui.label("never saved")
-                    .on_hover_text(
-                        "A snapshot holds the disk state only: the guest restarts from it with a normal boot",
-                    );
                 ui.end_row();
             });
     });
@@ -412,7 +394,7 @@ pub fn snapshots_ui(ui: &mut egui::Ui, env: &SnapshotsEnv<'_>) -> Option<Snapsho
         if let Some(e) = &list.error {
             theme::notice(
                 ui,
-                &format!("The snapshots could not be read: {}", e.message),
+                &format!("Could not read snapshots: {}", e.message),
                 Tone::Danger,
             );
             ui.add_space(8.0);
@@ -430,7 +412,7 @@ pub fn snapshots_ui(ui: &mut egui::Ui, env: &SnapshotsEnv<'_>) -> Option<Snapsho
                 ui,
                 tree.unavailable_reason
                     .as_deref()
-                    .unwrap_or("Snapshots are not available for this VM right now"),
+                    .unwrap_or("Snapshots unavailable for this VM"),
                 Tone::Neutral,
             );
             ui.add_space(8.0);
@@ -439,7 +421,7 @@ pub fn snapshots_ui(ui: &mut egui::Ui, env: &SnapshotsEnv<'_>) -> Option<Snapsho
             crate::empty_state(
                 ui,
                 "No snapshots yet.",
-                "Take one any time, the VM off or running. Reverting to it later brings the VM's disk back to that point (no memory is saved: the guest restarts from it with a normal boot).",
+                "Take one any time, VM off or running.",
             );
             return;
         }
@@ -459,7 +441,7 @@ fn loading(ui: &mut egui::Ui) {
     ui.vertical_centered(|ui| {
         ui.add_space(14.0);
         ui.spinner();
-        ui.label("Reading the snapshots\u{2026}");
+        ui.label("Loading\u{2026}");
         ui.add_space(14.0);
     });
 }
@@ -483,24 +465,15 @@ fn progress_or_outcome(ui: &mut egui::Ui, env: &SnapshotsEnv<'_>) {
             StorageOperation::TakeSnapshot => {
                 if v.state == VmState::Running {
                     (
-                        "Taking the snapshot (the VM is running)\u{2026}",
-                        "The disk is snapshotted exactly as the guest left it, like a power cut at that instant: crash-consistent. A thumbnail of the screen is kept.",
+                        "Taking the snapshot\u{2026}",
+                        Some("VM running: saved like a power cut at this instant."),
                     )
                 } else {
-                    (
-                        "Taking the snapshot\u{2026}",
-                        "LightVM saves the VM's disk state exactly as it is, with a copy of the UEFI variables. No memory is saved: the guest will restart from this state with a normal boot.",
-                    )
+                    ("Taking the snapshot\u{2026}", None)
                 }
             }
-            StorageOperation::RevertSnapshot => (
-                "Reverting to the snapshot\u{2026}",
-                "LightVM applies the snapshot to the VM's disk, restores the UEFI variables and the saved configuration. No memory is saved: the next start boots the guest from the saved disk state with a normal boot.",
-            ),
-            _ => (
-                "Deleting the snapshot\u{2026}",
-                "The snapshot is removed from the VM's disk. The other snapshots keep their state.",
-            ),
+            StorageOperation::RevertSnapshot => ("Reverting to the snapshot\u{2026}", None),
+            _ => ("Deleting the snapshot\u{2026}", None),
         };
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -514,11 +487,15 @@ fn progress_or_outcome(ui: &mut egui::Ui, env: &SnapshotsEnv<'_>) {
                     );
                 }
             });
-            ui.add(egui::Label::new(egui::RichText::new(body).small().color(p.text_weak)).wrap());
+            if let Some(body) = body {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(body).small().color(p.text_weak)).wrap(),
+                );
+            }
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(
-                        "The VM cannot be started or changed meanwhile. There is no time limit; only the Emergency Stop cancels the operation.",
+                        "The VM is locked until done. Only Emergency Stop cancels.",
                     )
                     .small()
                     .color(p.text_weak),
@@ -540,17 +517,12 @@ fn progress_or_outcome(ui: &mut egui::Ui, env: &SnapshotsEnv<'_>) {
         (RequestStatus::Done(_), SnapshotOp::Take) => {
             ("Snapshot taken.".to_owned(), Tone::Positive)
         }
-        (RequestStatus::Done(id), SnapshotOp::Revert(_)) => (
-            format!(
-                "Reverted {}: the next start boots the guest from that disk state, with a normal boot.",
-                label(*id)
-            ),
-            Tone::Positive,
-        ),
-        (RequestStatus::Done(_), SnapshotOp::Delete(_)) => (
-            "Snapshot deleted. The other snapshots keep their state.".to_owned(),
-            Tone::Positive,
-        ),
+        (RequestStatus::Done(id), SnapshotOp::Revert(_)) => {
+            (format!("Reverted to {}.", label(*id)), Tone::Positive)
+        }
+        (RequestStatus::Done(_), SnapshotOp::Delete(_)) => {
+            ("Snapshot deleted.".to_owned(), Tone::Positive)
+        }
         (RequestStatus::Done(_), SnapshotOp::Rename(_)) => {
             ("Snapshot renamed.".to_owned(), Tone::Positive)
         }
@@ -599,22 +571,18 @@ fn snapshot_row(
                             .truncate(),
                     );
                     if Some(s.snapshot_id) == tree.current {
-                        theme::pill(ui, "You are here", Tone::Accent).on_hover_text(
-                            "The VM's current state descends from this snapshot",
-                        );
+                        theme::pill(ui, "You are here", Tone::Accent);
                     }
                     if s.taken_while_running {
-                        theme::pill(ui, "While running", Tone::Warning).on_hover_text(
-                            "Taken while the VM ran: like a power cut at that instant, the disk is crash-consistent",
-                        );
+                        theme::pill(ui, "While running", Tone::Warning)
+                            .on_hover_text("Like a power cut at that instant");
                     } else if s.clean_shutdown {
-                        theme::pill(ui, "Clean", Tone::Positive).on_hover_text(
-                            "Taken with the VM off, after an observed clean shutdown of the guest (or before any run)",
-                        );
+                        theme::pill(ui, "Clean", Tone::Positive)
+                            .on_hover_text("Taken after a clean shutdown");
                     }
                     if s.firmware_saved {
                         theme::pill(ui, "Firmware saved", Tone::Neutral)
-                            .on_hover_text("A copy of the UEFI variables is kept with the snapshot");
+                            .on_hover_text("UEFI variables included");
                     }
                 });
                 let mut details = vec![format!("Created {}", format_time(s.created_at))];
@@ -622,7 +590,7 @@ fn snapshot_row(
                     details.push(s.description.lines().next().unwrap_or_default().to_owned());
                 }
                 details.push(format!("disk {} GiB", s.disk_gib));
-                details.push(format!("{} of own files", format_bytes(s.files_bytes)));
+                details.push(format!("{} stored", format_bytes(s.files_bytes)));
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(details.join(" \u{b7} "))
@@ -638,8 +606,7 @@ fn snapshot_row(
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let delete_hover = blocked
-                    .unwrap_or("Removes this snapshot from the VM's disk (asks for confirmation); the others keep their state");
+                let delete_hover = blocked.unwrap_or("Other snapshots are kept");
                 if button(
                     ui,
                     blocked.is_none(),
@@ -652,8 +619,7 @@ fn snapshot_row(
                 {
                     *choice = Some(SnapshotAction::Delete(s.snapshot_id));
                 }
-                let rename_hover = blocked
-                    .unwrap_or("New name and description (asks for confirmation)");
+                let rename_hover = blocked.unwrap_or("Change name and description");
                 if button(
                     ui,
                     blocked.is_none(),
@@ -668,9 +634,9 @@ fn snapshot_row(
                 let revert_hover = match blocked {
                     Some(r) => r,
                     None if Some(s.snapshot_id) == tree.current => {
-                        "The VM's current state already descends from this snapshot"
+                        "The current state comes from this snapshot"
                     }
-                    None => "Brings the VM's disk back to this snapshot, with its UEFI variables and configuration; the VM must be stopped (asks for confirmation)",
+                    None => "Restores disk, firmware and settings; the VM must be off",
                 };
                 if button(
                     ui,
@@ -762,13 +728,13 @@ mod tests {
             .with_detail("free_bytes", "1073741824");
         assert!(
             error_text(&take, &fr).contains("4.0 GiB")
-                && error_text(&take, &fr).contains("1.0 GiB is free"),
+                && error_text(&take, &fr).contains("1.0 GiB free"),
         );
         let fr = Failure::coded(ErrorCode::StateConflict, "x")
             .with_detail("reason", "snapshots_unavailable");
         assert!(
-            error_text(&take, &fr).contains("snapshots are not available"),
-            "snapshots are not available"
+            error_text(&take, &fr).contains("snapshots unavailable"),
+            "snapshots unavailable"
         );
         let revert = SnapshotOp::Revert(SnapshotId::new_v7());
         let fr = Failure::coded(
@@ -776,8 +742,8 @@ mod tests {
             "reverting to a snapshot needs the VM stopped: shut it down first",
         );
         assert!(
-            error_text(&revert, &fr).contains("offers to shut it down normally first"),
-            "offers to shut it down normally first"
+            error_text(&revert, &fr).contains("must be stopped first"),
+            "must be stopped first"
         );
     }
 

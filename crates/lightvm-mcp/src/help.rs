@@ -72,13 +72,13 @@ States reported by `session_status` (`state`):
 
 ## Request and approval
 - `session_request` takes a `purpose`, shown to the user as the session objective.
-- The result carries a `verification_code` (e.g. `482-913`). The LightVM app shows the same code \
-next to the request, and the user compares the two before approving: matching codes prove the \
-request in the app is this one.
-- A request needs a valid pairing: the user writes it in the app (Agents page, **Pair a \
-client…**, with agent access switched on); it is valid for 10 minutes. Without it the request is \
-refused with `unauthenticated`. The adapter reads the pairing at each request, so it does not \
-need to be restarted after a new pairing.
+- The LightVM app asks the user to allow the request (one click; the user may also customize \
+or deny it). The result still carries a `verification_code` field for compatibility; nobody \
+needs to compare it.
+- A request needs a valid pairing: while agent access is switched on in the app (AI Workspace \
+page), the app keeps the pairing file up to date by itself. Without it the request is refused \
+with `unauthenticated`. The adapter reads the pairing at each request, so it does not need to \
+be restarted after the file is renewed.
 - `session_status` with `wait_s` (up to 50 s) returns as soon as the user decides, or when \
 `wait_s` elapses with the request still pending.
 - One session at a time. A request while one is pending or active returns that one.
@@ -107,7 +107,7 @@ const STANDING: &str = "\
 The user can create, in the LightVM app, a **standing grant**: a permission for this client on \
 one VM, with its capabilities, that lasts at most 7 days. The app then writes the pairing file \
 with the grant's credential. While the grant lives, a `session_request` is decided by the grant \
-at once: no verification code is compared and nobody clicks in the app. The result shows \
+at once: nobody clicks in the app. The result shows \
 `state: active` and `standing: true`. The capabilities are those of the grant.
 
 ## What renews by itself
@@ -260,7 +260,7 @@ result also reports the current session state.",
 of the VM's network endpoints the client would like, for example `[\"sql.lan\"]`; the user \
 decides), optional `shares` (named Tools shares, for example `[{\"name\":\"build\",\"write\":true}]`; \
 added to the purpose the user reads, the user grants them or not). Result: `state: pending`, \
-`verification_code` (the same code the LightVM app shows next to the request), \
+`verification_code` (kept for compatibility, nobody compares it), \
 `request_expires_at`. Requires a pairing written by the app (see topic `session`). Under a \
 standing grant created by the user in the app: `state: active` and `standing: true` at once, \
 capabilities of the grant (topic `standing`).",

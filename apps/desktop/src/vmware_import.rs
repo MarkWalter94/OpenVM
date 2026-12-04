@@ -15,7 +15,7 @@ use lightvm_proto::ipc::{
     ImportWarning, ImportWarningKind, NotImportedItem, VmwareController, VmwareImportPhase,
     VmwareImportPreview,
 };
-use lightvm_proto::{DiskController, DisplayAdapter, Firmware, GuestOs, VmName, VmRecord};
+use lightvm_proto::{DiskController, DisplayAdapter, GuestOs, VmName, VmRecord};
 
 use crate::dashboard::{format_bytes, format_mib, os_label};
 use crate::service::{Failure, RequestStatus, VmwareImportState};
@@ -26,7 +26,8 @@ use crate::wizard::{firmware_text, validate_name};
 pub const TITLE: &str = "Import VMware VM";
 
 /// Description under the title.
-pub const DESCRIPTION: &str = "A VMware Workstation or Player VM is converted into a new LightVM VM. The VMware files are only read: they are never modified and the VM keeps working in VMware.";
+pub const DESCRIPTION: &str =
+    "Converts a VMware Workstation or Player VM. The VMware files are never modified.";
 
 /// Accessible name of the name field.
 pub const NAME_FIELD: &str = "Name of the imported VM";
@@ -34,11 +35,11 @@ pub const NAME_FIELD: &str = "Name of the imported VM";
 /// Text of the storage driver warning when LightVM cannot prepare the disk
 /// itself (ADR-0030: storage helper not installed, or a combination it
 /// does not cover).
-pub const STORAGE_DRIVER_WARNING: &str = "Windows may not start: storage driver preparation needed. The disk was on a controller LightVM cannot keep (an LSI Logic SCSI controller, which LightVM cannot emulate, or an NVMe disk with legacy BIOS, which the BIOS of LightVM cannot start from): Windows stops at boot (STOP 0x7B) until the driver of the new controller is enabled, and the storage helper that enables it automatically is not installed. Prepare the VM in VMware before importing, as described in the user guide, section \u{201c}Importing a VMware VM\u{201d}, \u{201c}LSI Logic disks\u{201d}.";
+pub const STORAGE_DRIVER_WARNING: &str = "Windows may not start: storage driver preparation needed. Prepare the VM in VMware first: see the user guide, \u{201c}Importing a VMware VM\u{201d}.";
 
 /// Text of the storage driver notice when LightVM prepares the disk itself
 /// (ADR-0030, storage helper).
-pub const STORAGE_DRIVER_ENABLED: &str = "The disk was on a controller LightVM cannot keep (an LSI Logic SCSI controller, which LightVM cannot emulate, or an NVMe disk with legacy BIOS, which the BIOS of LightVM cannot start from). LightVM sets the guest's own Windows driver of the new controller to start at boot, in the converted disk only: the VMware VM is not changed. If Windows in VMware was hibernated, used Fast Startup or was not shut down cleanly, the import stops and says so. Windows may ask to be activated again: its hardware changed.";
+pub const STORAGE_DRIVER_ENABLED: &str = "LightVM enables the Windows driver of the new disk controller in the converted disk; the VMware VM is not changed. Windows may ask to be activated again.";
 
 /// Import page state, from the choice of the `.vmx` to the outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,29 +151,19 @@ pub fn display_label(d: DisplayAdapter, os: GuestOs) -> &'static str {
 /// What a part that is not imported means for the user.
 pub fn not_imported_text(item: NotImportedItem) -> &'static str {
     match item {
-        NotImportedItem::Network => "Network adapters: LightVM VMs are offline, without network",
-        NotImportedItem::SharedFolders => {
-            "Shared folders: they will come later through LightVM Tools"
-        }
-        NotImportedItem::Usb => {
-            "USB controllers and devices: they will come later through LightVM Tools"
-        }
+        NotImportedItem::Network => "Network adapters: the VM is offline",
+        NotImportedItem::SharedFolders => "Shared folders: use LightVM Tools",
+        NotImportedItem::Usb => "USB devices: use LightVM Tools",
         NotImportedItem::Sound => "Sound card",
         NotImportedItem::Accelerated3d => "3D acceleration",
-        NotImportedItem::Snapshots => {
-            "Snapshots: only the current state is converted, the snapshots are not kept"
-        }
-        NotImportedItem::OtherDisk => "Other hard disk: only the main disk is converted",
-        NotImportedItem::CdRom => {
-            "CD/DVD drive: an ISO can be imported as a data medium from the media library (Settings)"
-        }
+        NotImportedItem::Snapshots => "Snapshots: only the current state is kept",
+        NotImportedItem::OtherDisk => "Other disks: only the main disk is converted",
+        NotImportedItem::CdRom => "CD/DVD drive: add the ISO as a data medium in Settings",
         NotImportedItem::Floppy => "Floppy drive",
         NotImportedItem::SerialPort => "Serial port",
         NotImportedItem::ParallelPort => "Parallel port",
         NotImportedItem::Printer => "Virtual printer",
-        NotImportedItem::VmwareToolsFeatures => {
-            "VMware Tools features (clipboard, drag and drop, time sync): they will come later through LightVM Tools"
-        }
+        NotImportedItem::VmwareToolsFeatures => "VMware Tools features: use LightVM Tools",
     }
 }
 
@@ -182,28 +173,22 @@ pub fn warning_text(w: &ImportWarning) -> String {
         ImportWarningKind::StorageDriverPreparation => STORAGE_DRIVER_WARNING,
         ImportWarningKind::StorageDriverEnabled => STORAGE_DRIVER_ENABLED,
         ImportWarningKind::ControllerReplaced => {
-            "The disk controller of the VM cannot be emulated: the disk is attached to the standard controller of the system. Standard Linux distributions start; a custom initramfs may lack the driver."
+            "Disk controller not supported: the system's standard one is used. A custom initramfs may lack its driver."
         }
-        ImportWarningKind::MemoryRaised => {
-            "The memory was raised to the minimum LightVM accepts for this system."
-        }
-        ImportWarningKind::MemoryLowered => {
-            "The memory was lowered to what this computer can give the VM."
-        }
-        ImportWarningKind::VcpusLowered => {
-            "The virtual processors were lowered to what this computer has."
-        }
+        ImportWarningKind::MemoryRaised => "Memory raised to the minimum for this system.",
+        ImportWarningKind::MemoryLowered => "Memory lowered to what this computer can give.",
+        ImportWarningKind::VcpusLowered => "Virtual processors lowered to what this computer has.",
         ImportWarningKind::TopologyChanged => {
-            "The CPU topology of VMware (cores per socket) could not be kept: one socket per virtual processor is used."
+            "Cores per socket not kept: one socket per processor."
         }
         ImportWarningKind::Windows8Or81 => {
-            "VMware uses the same guest type for Windows 8 and 8.1: LightVM supports Windows 8.1 only."
+            "VMware uses one guest type for Windows 8 and 8.1: only 8.1 is supported."
         }
         ImportWarningKind::NewUefiVariables => {
-            "UEFI VM: the firmware starts with new settings, so the boot entries of VMware are not carried over; the default boot loader of the disk is used."
+            "UEFI: VMware boot entries are not carried over; the disk's default boot loader is used."
         }
         ImportWarningKind::DirtyDisk => {
-            "A disk file was not closed cleanly by VMware: the guest may check its file system at the first start."
+            "A disk was not closed cleanly: the guest may check it at first start."
         }
     };
     match &w.detail {
@@ -217,10 +202,8 @@ pub fn phase_text(phase: VmwareImportPhase) -> &'static str {
     match phase {
         VmwareImportPhase::Checking => "Checking the VMware files…",
         VmwareImportPhase::Converting => "Converting the disk…",
-        VmwareImportPhase::PreparingDisk => {
-            "Enabling the Windows storage driver in the converted disk…"
-        }
-        VmwareImportPhase::Finishing => "Checking the converted disk and creating the VM…",
+        VmwareImportPhase::PreparingDisk => "Enabling the Windows storage driver…",
+        VmwareImportPhase::Finishing => "Creating the VM…",
     }
 }
 
@@ -281,10 +264,7 @@ pub fn import_ui(
             theme::card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(format!(
-                        "Examining \u{201c}{}\u{201d} and its disks…",
-                        flow.file_name
-                    ));
+                    ui.label(format!("Examining \u{201c}{}\u{201d}…", flow.file_name));
                 });
             });
             buttons(ui, env, &mut action, false, None);
@@ -371,7 +351,7 @@ fn buttons(
                     theme::primary(ui, "Import").min_size(size),
                 )
                 .on_disabled_hover_text(if env.active {
-                    "Enter a valid name; the catalog volume needs enough free space"
+                    "Needs a valid name and enough free space"
                 } else {
                     "The supervisor is not connected"
                 });
@@ -442,7 +422,7 @@ fn preview_view(
                     ui,
                     "Disk size",
                     format!(
-                        "{} virtual · {} used on the host",
+                        "{} ({} used)",
                         format_bytes(d.virtual_size_bytes),
                         format_bytes(d.allocated_bytes)
                     ),
@@ -452,14 +432,14 @@ fn preview_view(
                     "Snapshots",
                     match d.snapshot_levels {
                         0 => "none".to_owned(),
-                        1 => "1 level, flattened into the converted disk".to_owned(),
-                        n => format!("{n} levels, flattened into the converted disk"),
+                        1 => "1 level, merged".to_owned(),
+                        n => format!("{n} levels, merged"),
                     },
                 );
             });
     });
 
-    theme::group_title(ui, "New LightVM VM");
+    theme::group_title(ui, "New VM");
     theme::card(ui, |ui| {
         let label = ui.label(egui::RichText::new("Name").color(p.text));
         let r = ui.add(
@@ -503,11 +483,7 @@ fn preview_view(
                 };
                 grid_row(ui, "Virtual processors", cpus);
                 grid_row(ui, "Memory", format_mib(c.memory_mib));
-                grid_row(
-                    ui,
-                    "Disk",
-                    format!("{} GiB, converted to QCOW2", c.disk_gib),
-                );
+                grid_row(ui, "Disk", format!("{} GiB", c.disk_gib));
                 if let Some(h) = hw {
                     grid_row(
                         ui,
@@ -527,16 +503,16 @@ fn preview_view(
             ui.radio_value(
                 &mut flow.display,
                 DisplayAdapter::Standard,
-                "Standard VGA (works with every Windows)",
+                "Standard VGA (works everywhere)",
             );
             ui.radio_value(
                 &mut flow.display,
                 DisplayAdapter::VmwareSvga,
-                "VMware SVGA II: uses the VMware Tools display driver of the guest",
+                "VMware SVGA II (needs VMware Tools in the guest)",
             );
             if pr.vmware_tools_hint {
                 ui.label(
-                    egui::RichText::new("The VMware Tools appear to be installed in this VM.")
+                    egui::RichText::new("VMware Tools seem installed.")
                         .small()
                         .color(p.text_weak),
                 );
@@ -549,43 +525,10 @@ fn preview_view(
         }
     });
 
-    theme::group_title(ui, "Imported");
-    theme::card(ui, |ui| {
-        let mut items = vec![
-            format!(
-                "System: {} ({})",
-                os_label(c.guest_os),
-                firmware_text(c.guest_os, c.firmware)
-            ),
-            format!(
-                "Processors and memory: {} vCPU, {}",
-                c.vcpus,
-                format_mib(c.memory_mib)
-            ),
-            if d.snapshot_levels > 0 {
-                "Disk: the current state, snapshots flattened into one QCOW2 disk".to_owned()
-            } else {
-                "Disk: converted into a QCOW2 disk of the LightVM catalog".to_owned()
-            },
-        ];
-        if let Some(h) = hw {
-            items.push(format!(
-                "Disk controller: {}",
-                controller_label(h.disk_controller)
-            ));
-        }
-        if c.firmware == Firmware::Uefi {
-            items.push("Firmware: UEFI, with new firmware settings".into());
-        }
-        for i in items {
-            ui.label(format!("• {i}"));
-        }
-    });
-
     theme::group_title(ui, "Not imported");
     theme::card(ui, |ui| {
         if pr.not_imported.is_empty() {
-            ui.label(egui::RichText::new("Nothing else in this VM.").color(p.text_weak));
+            ui.label(egui::RichText::new("Nothing.").color(p.text_weak));
         }
         for n in &pr.not_imported {
             let text = match &n.detail {
@@ -599,14 +542,11 @@ fn preview_view(
     ui.add_space(8.0);
     let space = match pr.free_bytes {
         Some(f) => format!(
-            "Space needed on the catalog volume: {} · free: {}",
+            "Space needed: {} · free: {}",
             format_bytes(pr.required_bytes),
             format_bytes(f)
         ),
-        None => format!(
-            "Space needed on the catalog volume: {}",
-            format_bytes(pr.required_bytes)
-        ),
+        None => format!("Space needed: {}", format_bytes(pr.required_bytes)),
     };
     if space_ok(pr) {
         theme::status(ui, &space, Tone::Neutral);
@@ -639,7 +579,7 @@ fn outcome_view(
                 ui.add_space(6.0);
                 let (phase, percent) = s.progress.unwrap_or((VmwareImportPhase::Checking, 0));
                 let text = if cancelling {
-                    "Cancelling: the partial disk is removed…"
+                    "Cancelling…"
                 } else {
                     phase_text(phase)
                 };
@@ -655,16 +595,14 @@ fn outcome_view(
                 );
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(
-                        "The VMware files are only read. Cancelling leaves nothing behind.",
-                    )
-                    .small()
-                    .color(theme::Palette::of(ui).text_weak),
+                    egui::RichText::new("Cancelling leaves nothing behind.")
+                        .small()
+                        .color(theme::Palette::of(ui).text_weak),
                 );
                 if let RequestStatus::Failed(f) = &s.cancel {
                     theme::notice(
                         ui,
-                        &format!("Cancellation refused: {}", plain_message(f)),
+                        &format!("Cannot cancel: {}", plain_message(f)),
                         Tone::Warning,
                     );
                 }
@@ -684,7 +622,7 @@ fn outcome_view(
             done_view(ui, vm);
             ui.add_space(14.0);
             if ui
-                .add(theme::primary(ui, "Go to the VM").min_size(size))
+                .add(theme::primary(ui, "Open VM").min_size(size))
                 .clicked()
             {
                 *action = Some(ImportAction::Close);
@@ -694,11 +632,7 @@ fn outcome_view(
             let cancelled = matches!(s.cancel, RequestStatus::Done(true));
             theme::card(ui, |ui| {
                 if cancelled {
-                    theme::notice(
-                        ui,
-                        "Import cancelled: no VM was created and the partial disk was removed.",
-                        Tone::Warning,
-                    );
+                    theme::notice(ui, "Import cancelled: no VM was created.", Tone::Warning);
                 } else {
                     theme::notice(
                         ui,
@@ -707,11 +641,9 @@ fn outcome_view(
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new(
-                            "No VM was created. The VMware files were not modified.",
-                        )
-                        .small()
-                        .color(theme::Palette::of(ui).text_weak),
+                        egui::RichText::new("No VM was created.")
+                            .small()
+                            .color(theme::Palette::of(ui).text_weak),
                     );
                 }
             });
@@ -721,7 +653,7 @@ fn outcome_view(
                     *action = Some(ImportAction::Close);
                 }
                 if ui
-                    .add_enabled(env.active, egui::Button::new("Back to the preview"))
+                    .add_enabled(env.active, egui::Button::new("Back"))
                     .clicked()
                 {
                     flow.submitted = false;
@@ -737,7 +669,7 @@ fn done_view(ui: &mut egui::Ui, vm: &VmRecord) {
         theme::notice(
             ui,
             &format!(
-                "Imported: \u{201c}{}\u{201d} is in the catalog with its converted disk.",
+                "Imported: \u{201c}{}\u{201d} is in the catalog.",
                 vm.config.name.as_str()
             ),
             Tone::Positive,

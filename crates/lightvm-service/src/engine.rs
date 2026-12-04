@@ -318,8 +318,12 @@ pub trait VmEngine: Send + 'static {
     /// Grant and lease expiries: expired sessions end and their VMs are
     /// Emergency-Stopped.
     fn tick_sessions(&mut self) {}
-    /// Input owner of a VM (decided by the user).
-    fn set_input_owner(&mut self, _vm_id: VmId, _owner: InputOwner) -> Result<(), PublicError> {
+    /// Input owner of a VM (decided by the user). Returns the previous owner.
+    fn set_input_owner(
+        &mut self,
+        _vm_id: VmId,
+        _owner: InputOwner,
+    ) -> Result<InputOwner, PublicError> {
         Err(PublicError::unsupported("agent sessions not available"))
     }
     /// Call of an agent session (the caller carries session and token).
@@ -524,6 +528,9 @@ pub struct CreatedSession {
     pub grant: Grant,
     /// First lease.
     pub lease: Lease,
+    /// Previous input owner of the VM, if the input was handed to the
+    /// session at approval (`give_input`).
+    pub input_from: Option<InputOwner>,
 }
 
 /// Cancellation check of a long storage operation, polled by its work.
@@ -1936,7 +1943,18 @@ where
             return;
         }
         self.last_refresh.insert(req.vm_id, (batch.run_id, now));
+        crate::diag!(
+            "lightvm-service: input geometry {}x{} differs from the known {:?}: re-read",
+            batch.geometry.width,
+            batch.geometry.height,
+            st.geometry.map(|g| (g.width, g.height))
+        );
         if let Some(g) = self.backend.refresh_geometry(req.vm_id, batch.run_id) {
+            crate::diag!(
+                "lightvm-service: display geometry re-read: {}x{}",
+                g.width,
+                g.height
+            );
             let _ = self.core.observe_geometry(req.vm_id, batch.run_id, g);
         }
     }
@@ -3727,21 +3745,31 @@ where
                 standing,
             },
         );
-        if new.give_input
-            && let Err(e) = self.core.set_input_owner(
+        let mut input_from = None;
+        if new.give_input {
+            let previous = self.core.input_owner(new.vm_id);
+            match self.core.set_input_owner(
                 Actor::User,
                 new.vm_id,
                 InputOwner::Agent { session_id: id },
-            )
-        {
-            // The grant has no `vm.input`: the session stays, without input.
-            crate::diag!("lightvm-service: input not handed over: {}", e.message);
+            ) {
+                Ok(()) => input_from = Some(previous),
+                // The grant has no `vm.input`: the session stays, without input.
+                Err(e) => {
+                    crate::diag!("lightvm-service: input not handed over: {}", e.message);
+                }
+            }
         }
         self.flush_input_releases();
         let info = self
             .session_info(id)
             .ok_or_else(|| PublicError::infrastructure("session not registered"))?;
-        Ok(CreatedSession { info, grant, lease })
+        Ok(CreatedSession {
+            info,
+            grant,
+            lease,
+            input_from,
+        })
     }
 
     fn list_sessions(&mut self) -> Vec<SessionInfo> {
@@ -3855,11 +3883,16 @@ where
         }
     }
 
-    fn set_input_owner(&mut self, vm_id: VmId, owner: InputOwner) -> Result<(), PublicError> {
+    fn set_input_owner(
+        &mut self,
+        vm_id: VmId,
+        owner: InputOwner,
+    ) -> Result<InputOwner, PublicError> {
         self.apply_observations();
+        let previous = self.core.input_owner(vm_id);
         let r = self.core.set_input_owner(Actor::User, vm_id, owner);
         self.flush_input_releases();
-        r
+        r.map(|()| previous)
     }
 
     fn agent_call(

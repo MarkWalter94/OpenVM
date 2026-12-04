@@ -70,7 +70,7 @@ use crate::engine::{
     StorageDone, VmEngine, VmImportSlot,
 };
 use crate::reports::{CallRecord, OpenReport, ReportStore};
-use lightvm_proto::report::{ReportFormat, SessionVerifier};
+use lightvm_proto::report::{InputControlBy, ReportFormat, SessionVerifier};
 
 /// Media imports hashing at the same time (each holds a worker thread).
 pub const MAX_CONCURRENT_IMPORTS: usize = 2;
@@ -1486,7 +1486,11 @@ impl SupervisorThread {
         if !self.reports.is_live(rec.session_id) {
             return;
         }
-        self.reports.call(rec);
+        // The first chunk of a capture is tracked only to record an
+        // observation the agent fetched (see `server`), not as a call.
+        if rec.call != "screenshot_chunk" {
+            self.reports.call(rec);
+        }
         if rec.screenshot
             && let Some(op) = rec.operation_id
             && let Some((meta, png)) = self.engine.session_screenshot(rec.session_id, op)
@@ -2289,6 +2293,16 @@ impl SupervisorThread {
                 let token = new.token.clone();
                 self.engine.create_session(*new).map(|c| {
                     self.open_report(&c);
+                    if let Some(previous) = c.input_from {
+                        self.reports.input_control(
+                            c.info.vm_id,
+                            previous,
+                            InputOwner::Agent {
+                                session_id: c.info.session_id,
+                            },
+                            InputControlBy::Approval,
+                        );
+                    }
                     ResponseBody::SessionGranted {
                         session_id: c.grant.session_id,
                         token,
@@ -2325,9 +2339,11 @@ impl SupervisorThread {
                 .map(|report| ResponseBody::SessionRevoked { session_id, report }),
             SupervisorRequest::SetInputOwner { vm_id, owner } => {
                 who()?;
-                self.engine
-                    .set_input_owner(vm_id, owner)
-                    .map(|()| ResponseBody::InputOwner { vm_id, owner })
+                self.engine.set_input_owner(vm_id, owner).map(|previous| {
+                    self.reports
+                        .input_control(vm_id, previous, owner, InputControlBy::User);
+                    ResponseBody::InputOwner { vm_id, owner }
+                })
             }
             SupervisorRequest::Report(req) => {
                 who()?;

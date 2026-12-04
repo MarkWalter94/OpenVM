@@ -99,23 +99,21 @@ fn lsilogic_windows_preview_warns_and_imports() {
     );
     h.get_by_label("windows7-64");
     h.get_by_label_contains("Windows 7 x64-000002.vmdk · scsi0:0 on LSI Logic parallel SCSI");
-    h.get_by_label("2 levels, flattened into the converted disk");
+    h.get_by_label("2 levels, merged");
     h.get_by_label("2 vCPU (1 socket × 2 cores)");
     h.get_by_label("SATA (AHCI) (VMware: LSI Logic parallel SCSI)");
     h.get_by_label_contains("Windows may not start: storage driver preparation needed");
-    h.get_by_label_contains("Shared folders: they will come later through LightVM Tools");
-    h.get_by_label_contains(
-        "USB controllers and devices: they will come later through LightVM Tools",
-    );
-    h.get_by_label_contains("Network adapters: LightVM VMs are offline");
-    h.get_by_label_contains("imported as a data medium from the media library");
-    h.get_by_label_contains("Space needed on the catalog volume");
+    h.get_by_label_contains("Shared folders: use LightVM Tools");
+    h.get_by_label_contains("USB devices: use LightVM Tools");
+    h.get_by_label_contains("Network adapters: the VM is offline");
+    h.get_by_label_contains("add the ISO as a data medium in Settings");
+    h.get_by_label_contains("Space needed: ");
     // Name prefilled from the VMware display name; SVGA offered.
     assert_eq!(
         h.get_by_role(Role::TextInput).value().as_deref(),
         Some("Windows 7 x64 - VS2010")
     );
-    h.get_by_label("VMware SVGA II: uses the VMware Tools display driver of the guest")
+    h.get_by_label("VMware SVGA II (needs VMware Tools in the guest)")
         .click();
     h.run_steps(4);
     hs.clear();
@@ -140,7 +138,7 @@ fn clean_linux_preview_has_no_display_choice() {
     );
     h.get_by_label("VMware Paravirtual SCSI (PVSCSI) (VMware: VMware Paravirtual SCSI)");
     h.get_by_label("none");
-    h.get_by_label_contains("boot entries of VMware are not carried over");
+    h.get_by_label_contains("VMware boot entries are not carried over");
     assert!(
         h.query_by_label_contains("storage driver preparation")
             .is_none()
@@ -234,7 +232,7 @@ fn progress_cancel_and_outcomes() {
     click(&mut h, "Cancel import");
     assert_eq!(hs.actions(), [ServiceCommand::CancelVmwareImport]);
     assert!(!enabled(&h, "Cancel import"));
-    h.get_by_label("Cancelling: the partial disk is removed…");
+    h.get_by_label("Cancelling…");
     // The service cancels: the import fails with the cancellation.
     hs.update(|s| {
         s.vmware.cancel = RequestStatus::Done(true);
@@ -247,7 +245,7 @@ fn progress_cancel_and_outcomes() {
     h.get_by_label_contains("Import cancelled: no VM was created");
     // Back to the preview, import again: this time it fails.
     hs.clear();
-    click(&mut h, "Back to the preview");
+    click(&mut h, "Back");
     assert_eq!(hs.actions(), [ServiceCommand::PreviewVmwareImport(vmx())]);
     hs.update(|s| s.vmware.preview = RequestStatus::Done(Box::new(vmware_preview_linux())));
     h.run_steps(4);
@@ -263,7 +261,7 @@ fn progress_cancel_and_outcomes() {
         "The import failed: Not enough free space on the catalog volume (qemu-img convert)",
     );
     // Third attempt succeeds: the page shows the VM and closes.
-    click(&mut h, "Back to the preview");
+    click(&mut h, "Back");
     hs.update(|s| s.vmware.preview = RequestStatus::Done(Box::new(vmware_preview_linux())));
     h.run_steps(4);
     click(&mut h, "Import");
@@ -279,6 +277,6 @@ fn progress_cancel_and_outcomes() {
     });
     h.run_steps(4);
     h.get_by_label_contains("Imported: \u{201c}debian12\u{201d} is in the catalog");
-    click(&mut h, "Go to the VM");
+    click(&mut h, "Open VM");
     assert!(h.state().vmware_import().is_none());
 }

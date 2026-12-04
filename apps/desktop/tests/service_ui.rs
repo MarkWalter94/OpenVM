@@ -200,10 +200,8 @@ fn install_media_hint_after_first_run() {
     let mut h = harness(connected(vec![installed, fresh]), true);
     h.run();
     assert_eq!(
-        h.query_all_by_label(
-            "Installation finished? Remove the installation media so the VM boots from its disk."
-        )
-        .count(),
+        h.query_all_by_label("Installation done? Remove the ISO to boot from disk.")
+            .count(),
         1,
         "only the VM whose disk holds a system shows the hint"
     );

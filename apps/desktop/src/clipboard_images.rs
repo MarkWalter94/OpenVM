@@ -20,7 +20,7 @@ pub fn dimensions(data: &[u8]) -> Result<(usize, usize)> {
         || height > 8192
         || width.checked_mul(height).is_none_or(|n| n > MAX_PIXELS)
     {
-        return Err("Clipboard image exceeds 4 million pixels or 8192 pixels per side".into());
+        return Err("Image too large (max 4 MP, 8192 px per side)".into());
     }
     Ok((width, height))
 }
@@ -77,7 +77,7 @@ fn path() -> ToolRelativePath {
 }
 fn check(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
-        Err("Clipboard image transfer cancelled".into())
+        Err("Image transfer cancelled".into())
     } else {
         Ok(())
     }

@@ -77,7 +77,7 @@ fn deletion_is_confirmed_and_waits_for_the_outcome() {
     click(&mut h, DATA);
     click(&mut h, "Delete medium");
     assert_eq!(hs.actions(), [ServiceCommand::DeleteMedia(media_id(2))]);
-    h.get_by_label("Waiting for the supervisor…");
+    h.get_by_label("Working…");
     assert!(!enabled(&h, "Delete medium"));
 
     // Done: the dialog closes and the list no longer shows the medium.
@@ -115,7 +115,7 @@ fn refusals_of_the_supervisor_are_explained() {
             RequestStatus::Failed(Failure::coded(ErrorCode::VmBusy, "media deletion: vm_busy"));
     });
     h.run_steps(4);
-    h.get_by_label_contains("holds it open. Stop the VM and try again.");
+    h.get_by_label_contains("it is in use. Stop the VM and try again.");
 }
 
 #[test]
@@ -152,21 +152,19 @@ fn location_missing_file_and_deletion_of_a_file_used_in_place() {
     let mut s = state();
     s.vms[0].config.install_media = None;
     let (mut h, hs) = harness(s);
-    h.get_by_label_contains(
-        r"D:\ISO\ubuntu-24.04.3-live-server-amd64.iso · used where it is, not copied",
-    );
+    h.get_by_label_contains(r"D:\ISO\ubuntu-24.04.3-live-server-amd64.iso · used in place");
     h.get_by_label_contains("Read-only copy in the LightVM catalog");
     assert!(h.query_by_label("File missing").is_none());
     click(&mut h, INSTALL);
-    h.get_by_label_contains("The ISO file itself");
-    h.get_by_label_contains("is kept where it is and is not changed");
+    h.get_by_label_contains("The ISO file (");
+    h.get_by_label_contains("is kept:");
     click(&mut h, "Cancel");
 
     hs.update(|s| s.media.records[0].missing = true);
     h.run_steps(4);
     h.get_by_label("File missing");
     h.get_by_label_contains(
-        r"File not found at D:\ISO\ubuntu-24.04.3-live-server-amd64.iso: put it back there, or import it again",
+        r"File not found at D:\ISO\ubuntu-24.04.3-live-server-amd64.iso: put it back or import it again",
     );
     // Still deletable (only the registry row goes).
     assert!(enabled(&h, INSTALL));

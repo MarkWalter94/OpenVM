@@ -110,7 +110,7 @@ fn page_lists_the_baselines_and_the_current_state() {
     h.run_steps(4);
     // Dashboard row: current state and baselines in one line.
     h.get_by_label_contains("On baseline \u{201c}Clean install\u{201d}");
-    h.get_by_label_contains("300 MiB of changes since the restore");
+    h.get_by_label_contains("300 MiB changed");
     h.get_by_label_contains("2 baselines (7.0 GiB)");
     open_page(&mut h, "lab");
     assert_eq!(h.state().baselines_vm(), Some(vm_id(1)));
@@ -150,8 +150,8 @@ fn creation_is_confirmed_and_shown_as_a_long_operation() {
     click(&mut h, "Create a baseline of lab");
     assert!(h.state().dialog_open());
     h.get_by_label("Create a baseline of \u{201c}lab\u{201d}?");
-    h.get_by_label_contains(&format!("read-only baseline \u{201c}{LABEL_3}\u{201d}"));
-    h.get_by_label_contains("only the Emergency Stop cancels the operation");
+    h.get_by_label_contains(&format!("Saves the disk as \u{201c}{LABEL_3}\u{201d}"));
+    h.get_by_label_contains("the VM cannot start meanwhile");
     assert_eq!(common::text_fields(&h), 0);
     // Esc cancels without effect.
     h.key_press(egui::Key::Escape);
@@ -169,14 +169,14 @@ fn creation_is_confirmed_and_shown_as_a_long_operation() {
             allow_unclean: false,
         }]
     );
-    h.get_by_label("Waiting for the supervisor…");
+    h.get_by_label("Working…");
     // The supervisor reports the operation running: the dialog closes, the
     // page shows the progress and every change of the VM is disabled.
     hs.update(|s| s.vms[0].baselines.operation = Some(StorageOperation::CreateBaseline));
     h.run_steps(4);
     assert!(!h.state().dialog_open());
     h.get_by_label("Creating the baseline…");
-    h.get_by_label_contains("only the Emergency Stop cancels the operation");
+    h.get_by_label_contains("Only Emergency Stop cancels");
     h.get_by_label("Creating baseline");
     for b in [
         "Create a baseline of lab",
@@ -242,14 +242,11 @@ fn unclean_stop_requires_explicit_consent() {
     h.run_steps(4);
     assert!(h.state().dialog_open());
     h.get_by_label("\u{201c}lab\u{201d} was not shut down cleanly");
-    h.get_by_label_contains("stays marked Not verified");
+    h.get_by_label_contains("will be marked Not verified");
     // Without the consent the action is disabled.
     assert!(!enabled(&h, "Create unverified baseline"));
-    h.get_by_role_and_label(
-        Role::CheckBox,
-        "I understand: the baseline is marked Not verified",
-    )
-    .click();
+    h.get_by_role_and_label(Role::CheckBox, "Mark it Not verified")
+        .click();
     h.run_steps(4);
     assert!(enabled(&h, "Create unverified baseline"));
     click(&mut h, "Create unverified baseline");
@@ -270,10 +267,8 @@ fn restore_explains_the_loss_and_reports_integrity_errors() {
     hs.clear();
     click(&mut h, "Restore baseline Before the update");
     h.get_by_label("Restore \u{201c}Before the update\u{201d}?");
-    h.get_by_label_contains(
-        "everything written since the restore of \u{201c}Clean install\u{201d} and its UEFI variables are lost",
-    );
-    h.get_by_label_contains("normal boot");
+    h.get_by_label_contains("loses changes since the restore of \u{201c}Clean install\u{201d}");
+    h.get_by_label_contains("The guest boots normally");
     // Keyboard focus on Cancel.
     assert!(button(&h, "Cancel").accesskit_node().is_focused());
     click(&mut h, "Discard and restore");
@@ -297,7 +292,7 @@ fn restore_explains_the_loss_and_reports_integrity_errors() {
         ),
     );
     h.run_steps(4);
-    let text = "The baseline was not restored: its files were changed or are missing on the host, so LightVM will not use it. Restore another baseline, or delete this one.";
+    let text = "The baseline was not restored: its files were changed or are missing. Restore another baseline or delete this one.";
     assert_eq!(h.query_all_by_label(text).count(), 2, "dialog and page");
     click(&mut h, "Cancel");
     assert!(!h.state().dialog_open());
@@ -316,8 +311,7 @@ fn restore_from_the_standalone_disk_warns_about_the_whole_disk() {
     open_page(&mut h, "lab");
     h.get_by_label("Standalone disk");
     click(&mut h, "Restore baseline Clean install");
-    h.get_by_label_contains("the VM's disk as it is now and its UEFI variables are lost");
-    h.get_by_label_contains("To keep the current state, create a baseline of it first.");
+    h.get_by_label_contains("loses its current disk state");
 }
 
 #[test]
@@ -327,7 +321,7 @@ fn deletion_waits_for_the_outcome_and_explains_refusals() {
     hs.clear();
     click(&mut h, "Delete baseline Before the update");
     h.get_by_label("Delete baseline \u{201c}Before the update\u{201d}?");
-    h.get_by_label_contains("(3.0 GiB) is removed from the host permanently");
+    h.get_by_label_contains("Frees 3.0 GiB");
     click(&mut h, "Delete baseline");
     assert_eq!(
         hs.actions(),
@@ -336,7 +330,7 @@ fn deletion_waits_for_the_outcome_and_explains_refusals() {
             baseline_id: baseline_id(2),
         }]
     );
-    h.get_by_label("Waiting for the supervisor…");
+    h.get_by_label("Working…");
     assert!(!enabled(&h, "Delete baseline"));
     // Refused: in use (the state changed meanwhile).
     set_request(
@@ -350,7 +344,7 @@ fn deletion_waits_for_the_outcome_and_explains_refusals() {
     h.run_steps(4);
     assert!(h.state().dialog_open());
     assert_eq!(
-        h.query_all_by_label_contains("it is in use, the VM's current state is built on it")
+        h.query_all_by_label_contains("it is in use by the current state")
             .count(),
         2
     );
@@ -365,7 +359,7 @@ fn deletion_waits_for_the_outcome_and_explains_refusals() {
     );
     h.run_steps(4);
     assert_eq!(
-        h.query_all_by_label_contains("it is protected (it belongs to an agent session)")
+        h.query_all_by_label_contains("it is protected (agent session)")
             .count(),
         2
     );
@@ -402,40 +396,40 @@ fn supervisor_refusals_are_explained() {
     let cases: [(Failure, &str); 6] = [
         (
             Failure::coded(ErrorCode::VmBusy, "baseline: vm_busy: busy"),
-            "the VM is busy (a start, a stop or another baseline operation is in progress, or one of its disks is open in another program)",
+            "the VM is busy (an operation is running or a disk is open elsewhere)",
         ),
         (
             Failure::coded(ErrorCode::ResourceLimit, "baseline: resource_limit: space")
                 .with_detail("needed_bytes", (6u64 << 30).to_string())
                 .with_detail("free_bytes", (2u64 << 30).to_string()),
-            "not enough free space on the catalog drive. It needs about 6.0 GiB, 2.0 GiB is free and LightVM keeps 1 GiB in reserve.",
+            "not enough free disk space. Needs about 6.0 GiB, 2.0 GiB free (LightVM keeps 1 GiB spare).",
         ),
         (
             Failure::coded(ErrorCode::ResourceLimit, "baseline: resource_limit: budget")
                 .with_detail("needed_bytes", (6u64 << 30).to_string())
                 .with_detail("budget_gib", "4"),
-            "it would exceed the VM's storage budget of 4 GiB (it needs about 6.0 GiB)",
+            "over the VM's 4 GiB storage budget (needs about 6.0 GiB)",
         ),
         (
             Failure::coded(
                 ErrorCode::StateConflict,
                 "baseline: state_conflict: operation cancelled by the Emergency Stop",
             ),
-            "cancelled by the Emergency Stop. Nothing was changed, the VM is as it was.",
+            "cancelled by Emergency Stop. Nothing changed.",
         ),
         (
             Failure::coded(
                 ErrorCode::Unsupported,
                 "baseline: unsupported: no image tool",
             ),
-            "this supervisor cannot handle baselines",
+            "the QEMU disk image tool is missing",
         ),
         (
             Failure::coded(
                 ErrorCode::StateConflict,
                 "baseline: state_conflict: the VM has no disk yet: start it once before taking a baseline",
             ),
-            "the VM has no disk yet. Start it once and install the system",
+            "the VM has no disk yet. Install the system first.",
         ),
     ];
     for (f, expected) in cases {
@@ -460,7 +454,7 @@ fn running_vm_and_missing_capability_disable_the_changes() {
     s.vms[0].state = VmState::Running;
     let (mut h, _hs) = harness(s);
     open_page(&mut h, "lab");
-    h.get_by_label("Stop the VM first: baselines are created and restored with the VM off.");
+    h.get_by_label("Stop the VM first.");
     for b in [
         "Create a baseline of lab",
         "Restore baseline Before the update",
@@ -493,7 +487,7 @@ fn empty_and_unread_lists() {
     s.baselines.clear();
     let (mut h, hs) = harness(s);
     open_page(&mut h, "lab");
-    h.get_by_label("Reading the baselines…");
+    h.get_by_label("Loading…");
     hs.update(|s| {
         s.baselines.insert(
             vm_id(1),
@@ -512,7 +506,7 @@ fn empty_and_unread_lists() {
             Some(Failure::new("baselines: connection closed"));
     });
     h.run_steps(4);
-    h.get_by_label("The list could not be read: baselines: connection closed");
+    h.get_by_label("Could not read baselines: baselines: connection closed");
 }
 
 /// Another VM's baseline operation is waiting: one at a time.

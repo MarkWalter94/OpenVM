@@ -31,7 +31,8 @@ impl Handles {
         self.sent.lock().unwrap().clone()
     }
     /// Recorded commands except the periodic ones (media list, ticket
-    /// requests, input, VM list re-read while a VM is starting).
+    /// requests, input, VM list re-read while a VM is starting, pairing
+    /// file kept up to date while agent access is on).
     pub(crate) fn actions(&self) -> Vec<ServiceCommand> {
         self.sent()
             .into_iter()
@@ -42,9 +43,18 @@ impl Handles {
                         | ServiceCommand::Refresh
                         | ServiceCommand::OpenConsole(_)
                         | ServiceCommand::Input(_)
+                        | ServiceCommand::CreatePairing
                 )
             })
             .collect()
+    }
+
+    /// How many times the app asked for a new pairing file.
+    pub(crate) fn pairings(&self) -> usize {
+        self.sent()
+            .iter()
+            .filter(|c| matches!(c, ServiceCommand::CreatePairing))
+            .count()
     }
     pub(crate) fn clear(&self) {
         self.sent.lock().unwrap().clear();

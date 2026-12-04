@@ -207,7 +207,7 @@ pub fn phase_label(phase: &str) -> &'static str {
         "" => "Stopping the supervisor",
         "checking" => "Checking the catalog",
         "copying" => "Copying the files",
-        "verifying" => "Verifying the copy (SHA-256)",
+        "verifying" => "Verifying the copy",
         "validating" => "Opening the moved catalog",
         "removing_source" => "Removing the old folder",
         _ => "Moving",
@@ -241,32 +241,32 @@ impl LightVmApp {
     /// Source catalog the Move button would move, or why it is disabled.
     pub(crate) fn move_availability(&self, running_vms: usize) -> Result<PathBuf, String> {
         if self.cli_config.is_some() {
-            return Err("The catalog was given on the command line (--catalog): start LightVM without --catalog to move it from here.".into());
+            return Err("Set by --catalog: start LightVM without it to move the catalog.".into());
         }
         if self.folder_picker.is_none() {
-            return Err("Folder picker not available on this platform.".into());
+            return Err("No folder picker on this platform.".into());
         }
         if self.restart.is_some() || self.catalog_move.is_some() {
-            return Err("Wait for the supervisor restart or stop to finish.".into());
+            return Err("Wait for the supervisor to restart or stop.".into());
         }
         if running_vms > 0 {
-            return Err("Stop every VM first: the catalog moves only with all VMs stopped.".into());
+            return Err("Stop every VM first.".into());
         }
         let chosen = self.settings.effective_catalog();
         let source = match (&self.service, &self.applied_service) {
             (Some(_), None) => {
-                return Err("The supervisor was not started by this window: stop it, then move the catalog.".into());
+                return Err("Supervisor not started by this window: stop it first.".into());
             }
             (Some(_), Some((applied, _))) => {
                 if chosen.as_ref() != Some(applied) {
-                    return Err("The catalog folder was changed but not applied: restart the supervisor first.".into());
+                    return Err("Folder change not applied: restart the supervisor first.".into());
                 }
                 applied.clone()
             }
             (None, _) => chosen.ok_or("The catalog folder cannot be determined.")?,
         };
         if !source.join(CATALOG_DB).is_file() {
-            return Err("There is no catalog in this folder yet: nothing to move.".into());
+            return Err("No catalog in this folder yet.".into());
         }
         Ok(source)
     }
@@ -363,7 +363,7 @@ impl LightVmApp {
         self.agent_session = None;
         self.approve_form = None;
         self.revoke_dialog = None;
-        self.pairing_dialog = None;
+        self.quick_approval = None;
         self.service_error = None;
         let (st, c, ctx2) = (status.clone(), cancel.clone(), ctx.clone());
         let spawned = std::thread::Builder::new()
@@ -452,7 +452,7 @@ impl LightVmApp {
                 let spec = ConfirmSpec {
                     title: "Move the catalog?".into(),
                     body: format!(
-                        "Every VM, disk, baseline, installation image and session report moves\nfrom {}\nto {}\n\nThe supervisor stops during the move and starts again afterwards. Every file is copied and checked (size and SHA-256), and the new catalog is opened, before the old folder is deleted; on the same drive the folder is just renamed. If anything fails, or you cancel, the catalog stays where it is.\n\nIt can take a while for large disks. The new folder gets the permissions of the folder that contains it: choose a place only your user account can read.",
+                        "All VMs, disks, baselines, ISOs and reports move\nfrom {}\nto {}\n\nThe supervisor stops meanwhile. Files are verified before the old folder is deleted; on failure nothing changes.\n\nThe new folder inherits its parent's permissions: pick a private place.",
                         flow.from.display(),
                         flow.to.display()
                     ),
@@ -474,7 +474,7 @@ impl LightVmApp {
                             enabled,
                             egui::Checkbox::new(
                                 &mut keep,
-                                "Keep the original folder (a full copy stays there; delete it yourself later)",
+                                "Keep the original folder (delete it yourself later)",
                             ),
                         );
                         true
@@ -516,7 +516,7 @@ fn outcome_text(o: &MoveOutcome, from: &Path, to: &Path) -> (String, String, Ton
             source_cleanup_error,
         } => {
             let mut body = format!(
-                "{} VMs, {} files ({}) are now in {}. LightVM uses this folder from now on.",
+                "{} VMs, {} files ({}) are now in {}.",
                 vms,
                 files,
                 format_bytes(*bytes),
@@ -524,11 +524,11 @@ fn outcome_text(o: &MoveOutcome, from: &Path, to: &Path) -> (String, String, Ton
             );
             match source_cleanup_error {
                 Some(e) => body.push_str(&format!(
-                    "\n\nThe old folder {} could not be removed completely ({e}): delete what is left of it yourself.",
+                    "\n\nThe old folder {} was not fully removed ({e}): delete the rest yourself.",
                     from.display()
                 )),
                 None if !source_removed => body.push_str(&format!(
-                    "\n\nThe original folder {} was kept: it is no longer used.",
+                    "\n\nThe old folder {} was kept, unused.",
                     from.display()
                 )),
                 None => {}
@@ -537,18 +537,12 @@ fn outcome_text(o: &MoveOutcome, from: &Path, to: &Path) -> (String, String, Ton
         }
         MoveOutcome::Failed(e) => (
             "Catalog not moved".into(),
-            format!(
-                "{e}\n\nNothing changed: the catalog is still in {}.",
-                from.display()
-            ),
+            format!("{e}\n\nThe catalog is still in {}.", from.display()),
             Tone::Danger,
         ),
         MoveOutcome::Cancelled => (
             "Move cancelled".into(),
-            format!(
-                "The partial copy was removed. The catalog is still in {}.",
-                from.display()
-            ),
+            format!("The catalog is still in {}.", from.display()),
             Tone::Warning,
         ),
     }

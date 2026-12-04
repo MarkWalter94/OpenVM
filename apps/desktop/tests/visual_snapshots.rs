@@ -255,8 +255,7 @@ fn snapshot_wizard_steps() {
     h.get_by_label("Step 3 of 7: System");
     // Not recognized: nothing preselected, Next disabled until a choice.
     h.snapshot("wizard_system_unrecognized");
-    h.get_by_label("Ubuntu LTS (x86-64), the reference system")
-        .click();
+    h.get_by_label("Ubuntu LTS (x86-64), recommended").click();
     h.run();
     next(&mut h);
     next(&mut h);
@@ -660,10 +659,7 @@ fn snapshot_agents_approval_form() {
     let (mut app, _hs) = agents_app(true, None);
     app.set_section(Section::Agents);
     let mut h = harness(app, egui::vec2(1100.0, 1700.0));
-    h.get_by_role_and_label(Role::Button, "Review the request of claude-desktop")
-        .click_accesskit();
-    h.run();
-    h.get_by_label("The agent shows the code 482-913")
+    h.get_by_role_and_label(Role::Button, "Customize…")
         .click_accesskit();
     h.run();
     h.snapshot("agents_approval_form");
@@ -910,7 +906,7 @@ fn snapshot_report_dialogs() {
     h.get_by_role_and_label(Role::Button, "Export the report")
         .click_accesskit();
     h.run();
-    h.get_by_label("Also save the 2 stored screenshots in a folder next to it")
+    h.get_by_label("Include the 2 screenshots")
         .click_accesskit();
     h.run();
     h.snapshot("dialog_report_export");

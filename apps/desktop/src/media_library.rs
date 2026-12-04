@@ -58,12 +58,7 @@ pub fn delete_refusal(
         return Some("Another medium is being deleted.".into());
     }
     let u = users(id, vms);
-    (!u.is_empty()).then(|| {
-        format!(
-            "Used by {}: remove it from the VM's Media settings, or delete the VM, first.",
-            quoted(&u)
-        )
-    })
+    (!u.is_empty()).then(|| format!("Used by {}: detach it from the VM first.", quoted(&u)))
 }
 
 /// Plain-language explanation of a failed deletion.
@@ -79,33 +74,26 @@ pub fn error_text(f: &Failure) -> String {
                 None => format!("{WHAT}: a VM uses it."),
             }
         }
-        Some(ErrorCode::VmBusy) => format!(
-            "{WHAT}: a running VM or another operation holds it open. Stop the VM and try again."
-        ),
-        Some(ErrorCode::NotFound) => "The medium is no longer in the registry.".into(),
+        Some(ErrorCode::VmBusy) => format!("{WHAT}: it is in use. Stop the VM and try again."),
+        Some(ErrorCode::NotFound) => "The medium no longer exists.".into(),
         Some(_) => format!("{WHAT}: {}.", f.message),
     }
 }
 
 /// What to do about a medium whose file is no longer found.
-pub const MISSING_HINT: &str = "LightVM uses the ISO where you selected it and does not keep a copy. Put the file back at this location (or connect its drive), or import it again in the New VM wizard.";
+pub const MISSING_HINT: &str = "Reconnect its drive, or restore the file.";
 
 /// Where the medium is, for the second line of its row, and its tone
 /// (danger when the file is missing).
 pub fn location_line(m: &MediaRecord) -> (String, Tone) {
     match (&m.location, m.missing) {
         (Some(path), true) => (
-            format!(
-                "File not found at {path}: put it back there, or import it again in the New VM wizard."
-            ),
+            format!("File not found at {path}: put it back or import it again."),
             Tone::Danger,
         ),
-        (Some(path), false) => (
-            format!("{path} \u{b7} used where it is, not copied"),
-            Tone::Neutral,
-        ),
+        (Some(path), false) => (format!("{path} \u{b7} used in place"), Tone::Neutral),
         (None, _) => (
-            "Read-only copy in the LightVM catalog (imported by an earlier version)".to_owned(),
+            "Read-only copy in the LightVM catalog".to_owned(),
             Tone::Neutral,
         ),
     }
@@ -130,9 +118,9 @@ pub fn media_ui(
     let mut choice = None;
     if let Some(e) = &media.error {
         let text = if e.unsupported {
-            "This supervisor does not provide the media registry.".to_owned()
+            "This supervisor has no media library.".to_owned()
         } else {
-            format!("The list could not be read: {}", e.message)
+            format!("Cannot read the list: {}", e.message)
         };
         theme::notice(ui, &text, Tone::Danger);
         if media.records.is_empty() {
@@ -145,9 +133,9 @@ pub fn media_ui(
             ui.add_space(14.0);
             if connected {
                 ui.spinner();
-                ui.label("Reading the media…");
+                ui.label("Loading media…");
             } else {
-                ui.label("Connect the supervisor to see the imported media.");
+                ui.label("Connect the supervisor to see media.");
             }
             ui.add_space(14.0);
         });
@@ -157,7 +145,7 @@ pub fn media_ui(
         crate::empty_state(
             ui,
             "No imported media.",
-            "ISOs you choose in the New VM wizard are used where they are, not copied, and can be used by any VM. Keep each file in its place: LightVM checks it before every start.",
+            "ISOs chosen in the New VM wizard appear here.",
         );
         return None;
     }
@@ -207,12 +195,10 @@ fn media_row(
                     );
                     theme::pill(ui, kind_label(m.kind), Tone::Neutral);
                     if !used.is_empty() {
-                        theme::pill(ui, "In use", Tone::Accent)
-                            .on_hover_text("The configuration of a VM uses this medium");
+                        theme::pill(ui, "In use", Tone::Accent);
                     }
                     if m.missing {
-                        theme::pill(ui, "File missing", Tone::Danger)
-                            .on_hover_text(MISSING_HINT);
+                        theme::pill(ui, "File missing", Tone::Danger).on_hover_text(MISSING_HINT);
                     }
                 });
                 let (where_text, tone) = location_line(m);
@@ -252,9 +238,9 @@ fn media_row(
             |ui| {
                 let refusal = delete_refusal(m.id, vms, connected, deleting);
                 let hover = refusal.as_deref().unwrap_or(if m.location.is_some() {
-                    "Removes this medium from LightVM; the ISO file stays where it is (asks for confirmation)"
+                    "The ISO file is kept"
                 } else {
-                    "Removes this medium and its copy from the host (asks for confirmation)"
+                    "Also deletes LightVM's copy"
                 });
                 let r = ui
                     .add_enabled(
@@ -331,7 +317,7 @@ pub fn dialog_ui(ui: &egui::Ui, d: &mut DeleteDialog, state: &ServiceState) -> D
     let refusal = if pending {
         None
     } else if !exists {
-        Some("The medium is no longer in the registry.".to_owned())
+        Some("The medium no longer exists.".to_owned())
     } else {
         delete_refusal(d.media_id, &state.vms, state.connected, false)
     };
@@ -341,12 +327,9 @@ pub fn dialog_ui(ui: &egui::Ui, d: &mut DeleteDialog, state: &ServiceState) -> D
     let spec = dialogs::ConfirmSpec {
         title: format!("Delete \u{201c}{}\u{201d}?", d.name),
         body: match &d.location {
-            Some(path) => format!(
-                "The medium is removed from LightVM's list. The ISO file itself ({}) is kept where it is and is not changed:\n{path}\nTo use it again, import it again in the New VM wizard.",
-                format_bytes(d.size)
-            ),
+            Some(path) => format!("The ISO file ({}) is kept:\n{path}", format_bytes(d.size)),
             None => format!(
-                "LightVM's read-only copy of this medium ({}) is removed from the host permanently. The original file you imported it from is not touched. To use it again, import it again in the New VM wizard.",
+                "LightVM's copy ({}) is removed from the host permanently. Your original file is not touched.",
                 format_bytes(d.size)
             ),
         },
@@ -389,7 +372,7 @@ mod tests {
         let f = Failure::coded(ErrorCode::VmBusy, "x");
         assert!(error_text(&f).contains("Stop the VM"));
         let f = Failure::coded(ErrorCode::NotFound, "x");
-        assert_eq!(error_text(&f), "The medium is no longer in the registry.");
+        assert_eq!(error_text(&f), "The medium no longer exists.");
         assert_eq!(
             error_text(&Failure::new("connection closed")),
             "The medium was not deleted: connection closed."

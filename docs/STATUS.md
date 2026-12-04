@@ -24,7 +24,7 @@ Operational document required by section 17 of `docs/ROADMAP.md`: current phase,
 | R2b | macOS Apple Silicon: product host layer and Windows 11 ARM64 up to Windows Setup | installation, OOBE, baseline; release hashes |
 | R2c | Windows guest profiles up to the first Setup page; Windows Vista x86 (imported) and Windows 11 x64 (installed) run through R6 | an installation through the wizard for each Windows system; XP, 7, 8.1 media |
 | R3, R4, R5 | not started | after the earlier milestones (section 12) |
-| R6 | VMware import, user snapshots, LightVM Tools, guest network, Windows 11 x64 with TPM, UI inspection, standing grant, backlog from real agent use: implemented, most of it verified on real guests | open items in the R6 sections below and in the R6 backlog of `RELEASE_PLAN.md` (items 14, 15, 17, 19, 20 open; item 16 done; item 18, fast input with feedback, done except typing with non-US guest layouts) |
+| R6 | VMware import, user snapshots, LightVM Tools, guest network, Windows 11 x64 with TPM, UI inspection, standing grant, backlog from real agent use: implemented, most of it verified on real guests | open items in the R6 sections below and in the R6 backlog of `RELEASE_PLAN.md` (items 14, 15, 19, 20 open; item 16 done; item 17, VM monitor in the notification area, done; item 18, fast input with feedback, done except typing with non-US guest layouts) |
 
 Classification used for each capability (section 16, item 6): `implemented`, `verified in simulation/test`, `verified on hardware`, `not verified`.
 
@@ -377,7 +377,7 @@ Started on 2026-11-18 at the owner's request (declared exception to ROADMAP sect
 
 ## R6 work: backlog from real agent use (Vista x86 guest)
 
-A day of agent-driven work in an imported Windows Vista x86 guest (VB6 builds, application against SQL Server through the endpoint allowlist, about 40 GUI scenarios) exposed hanging Tools calls, uploads that failed silently or could only be recovered by rebooting the guest, a 120 s `exec` cap, slow 16 KiB chunks, unusable shared folders, no way to wait for the guest, unreliable typing and a guest clock off by one hour. The idle reset of the Tools channel is fixed by R6-09; transfers and shares by R6-11; endpoint aliases and refused attempts by R6-12; Unicode typing, clock sync and key names by R6-13; wait primitives and VB6 UI inspection by R6-14; slow typing, feedback after input and screenshot crop by R6-15. The item list with its status is the R6 backlog of `docs/RELEASE_PLAN.md`; items 14, 15, 17, 19 and 20 are open (CLI, convenience snapshot, VM monitor in the notification area, outdated guest Tools reported, Tools connection lost after downloads), item 18 is partial (typing with non-US guest layouts).
+A day of agent-driven work in an imported Windows Vista x86 guest (VB6 builds, application against SQL Server through the endpoint allowlist, about 40 GUI scenarios) exposed hanging Tools calls, uploads that failed silently or could only be recovered by rebooting the guest, a 120 s `exec` cap, slow 16 KiB chunks, unusable shared folders, no way to wait for the guest, unreliable typing and a guest clock off by one hour. The idle reset of the Tools channel is fixed by R6-09; transfers and shares by R6-11; endpoint aliases and refused attempts by R6-12; Unicode typing, clock sync and key names by R6-13; wait primitives and VB6 UI inspection by R6-14; slow typing, feedback after input and screenshot crop by R6-15; the VM monitor in the notification area by R6-16. The item list with its status is the R6 backlog of `docs/RELEASE_PLAN.md`; items 14, 15, 19 and 20 are open (CLI, convenience snapshot, outdated guest Tools reported, Tools connection lost after downloads); item 17 is done; item 18 (typing with non-US guest layouts) is partial.
 
 | Item | Evidence | Declared outcome |
 | --- | --- | --- |
@@ -391,6 +391,7 @@ A day of agent-driven work in an imported Windows Vista x86 guest (VB6 builds, a
 | Wait primitives `vm_wait_ui` and `vm_guest_exec_wait` | `R6-14` | verified in test; not run through an approved MCP session on the guest |
 | UI inspection of VB6 controls (`vm_ui_tree`, `vm_ui_invoke`) | `R6-14` | verified on the real Vista guest after fixing the control types: window, buttons, TextBox value and focus, `set_value`, `invoke`; VB6 Labels are windowless and invisible to UI Automation |
 | Fast keyboard typing (batches of at most 12 key events on 20 ms deadlines), feedback after input (`observe_ms`, `observe_image`: screen changed or not, where, when settled), screenshot crop (`region`) | `R6-15` | verified in test and on the real Vista guest through an MCP session: 1,004 characters exact in 4.8 s (211 per second, 31 before), feedback settled in about 430 ms; `vm_keyboard_type` maps the US layout only |
+| VM monitor in the notification area (running VMs, the agent driving each, notifications when an agent asks or starts using a VM, console from the icon), takeover recorded in the session report | `R6-16` | verified in test and with a real agent on the Vista guest (approval, watching, take and give back control, report); console pointer capture fixed |
 
 ## R2c work: Windows guests
 

@@ -2844,6 +2844,16 @@ async fn execute(c: &mut Client, lanes: &Lanes, command: ServiceCommand) -> Resu
                     tokio::time::sleep(INPUT_RETRY_DELAY).await;
                 }
                 let b_target = (b.vm_id, b.run_id);
+                let b_shape = format!(
+                    "{}x{}, {} events, {} pointer moves",
+                    b.geometry.width,
+                    b.geometry.height,
+                    b.events.len(),
+                    b.events
+                        .iter()
+                        .filter(|e| matches!(e, InputEvent::PointerMove(_)))
+                        .count()
+                );
                 let req = VmRequest {
                     operation_id: OperationId::new_v7(),
                     vm_id: b.vm_id,
@@ -2860,6 +2870,9 @@ async fn execute(c: &mut Client, lanes: &Lanes, command: ServiceCommand) -> Resu
                             run_id: b_target.1,
                             message: format!("input refused: {}", code.as_str()),
                         });
+                        if let Some(e) = &error {
+                            crate::diag::log(&format!("console {}: batch {b_shape}", e.message));
+                        }
                         let mut s = lock(state);
                         // An accepted batch clears only the error of its
                         // own console.
@@ -2873,7 +2886,14 @@ async fn execute(c: &mut Client, lanes: &Lanes, command: ServiceCommand) -> Resu
                         return Ok(());
                     }
                     m if rate_limited(&m) => last = Some(m),
-                    m => return Err(context("input", failure(&m))),
+                    m => {
+                        let f = failure(&m);
+                        crate::diag::log(&format!(
+                            "console input refused: {}: batch {b_shape}",
+                            f.message
+                        ));
+                        return Err(context("input", f));
+                    }
                 }
             }
             Err(context(
@@ -2944,7 +2964,7 @@ async fn execute(c: &mut Client, lanes: &Lanes, command: ServiceCommand) -> Resu
             if !changes.is_empty() {
                 if !stopped {
                     return Err(Failure::new(format!(
-                        "VM \"{name}\" running: resources and limits can be changed only while the VM is stopped"
+                        "VM \"{name}\" is running: stop it to change resources and limits"
                     )));
                 }
                 let mut config = vm.config.clone();
@@ -3516,7 +3536,7 @@ async fn execute(c: &mut Client, lanes: &Lanes, command: ServiceCommand) -> Resu
                     let status = match &written {
                         Ok(_) => RequestStatus::Done(()),
                         Err(e) => RequestStatus::Failed(Failure::new(format!(
-                            "The unattended access was created, but its pairing file was not written ({e}): revoke it and create it again."
+                            "Unattended access created, but its pairing file was not written ({e}): revoke and create it again."
                         ))),
                     };
                     st.file = Some(match written {

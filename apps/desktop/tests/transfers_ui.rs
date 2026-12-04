@@ -218,7 +218,7 @@ fn prepared_drag_contains_only_the_selected_outbox_file_and_cleans_its_cache() {
         &mut h,
         &hs,
         |h| {
-            h.query_by_role_and_label(Role::Button, "Prepare drag…")
+            h.query_by_role_and_label(Role::Button, "Drag out…")
                 .is_some()
         },
         |_| ToolFileReply::Entries {
@@ -230,8 +230,7 @@ fn prepared_drag_contains_only_the_selected_outbox_file_and_cleans_its_cache() {
         },
     );
     hs.clear();
-    h.get_by_role_and_label(Role::Button, "Prepare drag…")
-        .click();
+    h.get_by_role_and_label(Role::Button, "Drag out…").click();
     pump(
         &mut h,
         &hs,
@@ -268,7 +267,7 @@ fn prepared_drag_contains_only_the_selected_outbox_file_and_cleans_its_cache() {
     assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3]);
     h.drop_at(at);
     h.run_steps(1);
-    h.get_by_role_and_label(Role::Button, "Clear prepared copy")
+    h.get_by_role_and_label(Role::Button, "Discard copy")
         .click();
     h.run_steps(2);
     assert!(!path.exists());

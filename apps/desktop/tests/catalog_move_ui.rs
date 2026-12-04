@@ -151,7 +151,7 @@ fn move_stops_the_supervisor_and_points_settings_to_the_new_folder() {
     // The plain folder change says the VMs stay behind.
     h.run();
     assert!(
-        h.query_all_by_label_contains("the VMs already in the catalog are not moved")
+        h.query_all_by_label_contains("do not move existing VMs")
             .next()
             .is_some()
     );

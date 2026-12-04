@@ -92,11 +92,10 @@ fn page_lists_the_snapshots_and_the_current_state() {
     assert_eq!(h.state().snapshots_vm(), Some(vm_id(1)));
     assert_eq!(hs.actions(), [ServiceCommand::ListSnapshots(vm_id(1))]);
     h.get_by_label("Snapshots \u{b7} lab");
-    // Summary: state, the snapshot the state descends from, count, memory.
+    // Summary: state, the snapshot the state descends from, count.
     h.get_by_label("Stopped");
-    h.get_by_label("the state descends from \u{201c}Before the update\u{201d}");
-    h.get_by_label("2 \u{b7} 2.0 MiB of own files");
-    h.get_by_label("never saved");
+    h.get_by_label("\u{201c}Before the update\u{201d}");
+    h.get_by_label("2 \u{b7} 2.0 MiB");
     // Both snapshots, with their badges and details.
     h.get_by_label("Clean install");
     h.get_by_label("Before the update");
@@ -109,11 +108,7 @@ fn page_lists_the_snapshots_and_the_current_state() {
         h.query_all_by_label_contains("Created 2026-10-10").count(),
         2
     );
-    assert_eq!(
-        h.query_all_by_label_contains("1.0 MiB of own files")
-            .count(),
-        2
-    );
+    assert_eq!(h.query_all_by_label_contains("1.0 MiB stored").count(), 2);
     // No text field anywhere: the name is chosen in the dialog.
     assert_eq!(common::text_fields(&h), 0);
     // Every row offers its three actions.
@@ -140,10 +135,7 @@ fn take_is_confirmed_with_a_name_and_a_description() {
     click(&mut h, "Take a snapshot of lab");
     assert!(h.state().dialog_open());
     h.get_by_label("Take a snapshot of \u{201c}lab\u{201d}?");
-    h.get_by_label_contains("No memory is saved");
-    h.get_by_label_contains(
-        "reverting to it later restarts the guest from that disk state with a normal boot",
-    );
+    h.get_by_label_contains("Saves the disk and UEFI variables. Memory is not saved.");
     h.get_by_label("Name");
     h.get_by_label("Description (optional)");
     assert_eq!(common::text_fields(&h), 2);
@@ -169,14 +161,14 @@ fn take_is_confirmed_with_a_name_and_a_description() {
             description: String::new(),
         }]
     );
-    h.get_by_label("Waiting for the supervisor\u{2026}");
+    h.get_by_label("Working\u{2026}");
     // The supervisor reports the operation running: the dialog closes, the
     // page shows the progress and every change of the VM is disabled.
     hs.update(|s| s.vms[0].baselines.operation = Some(StorageOperation::TakeSnapshot));
     h.run_steps(4);
     assert!(!h.state().dialog_open());
     h.get_by_label("Taking the snapshot\u{2026}");
-    h.get_by_label_contains("No memory is saved");
+    h.get_by_label_contains("The VM is locked until done");
     for b in [
         "Take a snapshot of lab",
         "Revert to snapshot \u{201c}Clean install\u{201d}",
@@ -214,15 +206,13 @@ fn take_while_running_is_crash_consistent() {
     open_page(&mut h, "lab");
     hs.clear();
     click(&mut h, "Take a snapshot of lab");
-    h.get_by_label_contains(
-        "the disk is snapshotted exactly as the guest left it, like a power cut at that instant (crash-consistent)",
-    );
+    h.get_by_label_contains("Saves the disk as it is now, like a power cut");
     click(&mut h, "Take snapshot");
-    h.get_by_label("Waiting for the supervisor\u{2026}");
+    h.get_by_label("Working\u{2026}");
     hs.update(|s| s.vms[0].baselines.operation = Some(StorageOperation::TakeSnapshot));
     h.run_steps(4);
-    h.get_by_label("Taking the snapshot (the VM is running)\u{2026}");
-    h.get_by_label_contains("crash-consistent");
+    h.get_by_label("Taking the snapshot\u{2026}");
+    h.get_by_label_contains("like a power cut at this instant");
 }
 
 #[test]
@@ -232,8 +222,8 @@ fn revert_with_the_vm_off_discards_and_reverts() {
     hs.clear();
     click(&mut h, "Revert to snapshot \u{201c}Clean install\u{201d}");
     h.get_by_label("Revert to \u{201c}Clean install\u{201d}?");
-    h.get_by_label_contains("is discarded");
-    h.get_by_label_contains("the guest starts from the saved disk state with a normal boot");
+    h.get_by_label_contains("are lost");
+    h.get_by_label_contains("The guest boots normally");
     h.get_by_label_contains("This cannot be undone");
     // Keyboard focus on Cancel.
     assert!(button(&h, "Cancel").accesskit_node().is_focused());
@@ -245,7 +235,7 @@ fn revert_with_the_vm_off_discards_and_reverts() {
             snapshot_id: snapshot_id(1),
         }]
     );
-    h.get_by_label("Waiting for the supervisor\u{2026}");
+    h.get_by_label("Working\u{2026}");
     hs.update(|s| s.vms[0].baselines.operation = Some(StorageOperation::RevertSnapshot));
     h.run_steps(4);
     assert!(!h.state().dialog_open());
@@ -268,7 +258,7 @@ fn revert_with_the_vm_off_discards_and_reverts() {
         RequestStatus::Done(snapshot_id(1)),
     );
     h.run_steps(4);
-    h.get_by_label("Reverted \u{201c}Clean install\u{201d}: the next start boots the guest from that disk state, with a normal boot.");
+    h.get_by_label("Reverted to \u{201c}Clean install\u{201d}.");
 }
 
 #[test]
@@ -280,8 +270,8 @@ fn revert_of_a_running_vm_shuts_down_first_and_offers_a_snapshot() {
     hs.clear();
     click(&mut h, "Revert to snapshot \u{201c}Clean install\u{201d}");
     h.get_by_label("Revert to \u{201c}Clean install\u{201d}?");
-    h.get_by_label("The VM is running, so first:");
-    let shut_down = "Shut down \u{201c}lab\u{201d} normally first (a revert needs the VM off)";
+    h.get_by_label("The VM is running. First:");
+    let shut_down = "Shut down \u{201c}lab\u{201d}";
     // Without the consent to the shutdown the action is disabled.
     assert!(!enabled(&h, "Shut down and revert"));
     h.get_by_role_and_label(Role::CheckBox, shut_down).click();
@@ -319,9 +309,8 @@ fn revert_of_a_running_vm_keeps_the_current_state_first() {
     open_page(&mut h, "lab");
     hs.clear();
     click(&mut h, "Revert to snapshot \u{201c}Clean install\u{201d}");
-    let shut_down = "Shut down \u{201c}lab\u{201d} normally first (a revert needs the VM off)";
-    let keep =
-        format!("Before that, take a snapshot of the current state (\u{201c}{LABEL_3}\u{201d})");
+    let shut_down = "Shut down \u{201c}lab\u{201d}";
+    let keep = format!("Snapshot the current state (\u{201c}{LABEL_3}\u{201d})");
     h.get_by_role_and_label(Role::CheckBox, shut_down).click();
     h.get_by_role_and_label(Role::CheckBox, &keep).click();
     h.run_steps(4);
@@ -366,7 +355,7 @@ fn confirm_running_revert(h: &mut Harness<'_, LightVmApp>, hs: &common::Handles)
     open_page(h, "lab");
     hs.clear();
     click(h, "Revert to snapshot \u{201c}Clean install\u{201d}");
-    let shut_down = "Shut down \u{201c}lab\u{201d} normally first (a revert needs the VM off)";
+    let shut_down = "Shut down \u{201c}lab\u{201d}";
     h.get_by_role_and_label(Role::CheckBox, shut_down).click();
     h.run_steps(4);
     click(h, "Shut down and revert");
@@ -428,7 +417,7 @@ fn delete_waits_for_the_outcome() {
     hs.clear();
     click(&mut h, "Delete snapshot \u{201c}Before the update\u{201d}");
     h.get_by_label("Delete snapshot \u{201c}Before the update\u{201d}?");
-    h.get_by_label_contains("The other snapshots keep their state");
+    h.get_by_label_contains("Other snapshots are kept. This cannot be undone.");
     h.get_by_label_contains("This cannot be undone");
     click(&mut h, "Delete snapshot");
     assert_eq!(
@@ -438,7 +427,7 @@ fn delete_waits_for_the_outcome() {
             snapshot_id: snapshot_id(2),
         }]
     );
-    h.get_by_label("Waiting for the supervisor\u{2026}");
+    h.get_by_label("Working\u{2026}");
     // Done: the snapshot is gone, the tree keeps the other one.
     hs.update(|s| {
         let tree = s
@@ -460,7 +449,7 @@ fn delete_waits_for_the_outcome() {
     );
     h.run_steps(4);
     assert!(!h.state().dialog_open());
-    h.get_by_label("Snapshot deleted. The other snapshots keep their state.");
+    h.get_by_label("Snapshot deleted.");
     assert!(h.query_by_label("Before the update").is_none());
 }
 
@@ -471,7 +460,7 @@ fn rename_edits_the_name_and_the_description() {
     hs.clear();
     click(&mut h, "Rename snapshot \u{201c}Before the update\u{201d}");
     h.get_by_label("Rename snapshot of \u{201c}lab\u{201d}?");
-    h.get_by_label_contains("Nothing changes on the disk");
+    h.get_by_label_contains("The disk does not change");
     assert_eq!(common::text_fields(&h), 2);
     h.get_by_role(Role::MultilineTextInput).click();
     h.run_steps(2);
@@ -488,7 +477,7 @@ fn rename_edits_the_name_and_the_description() {
             description: "kept for the demo".into(),
         }]
     );
-    h.get_by_label("Waiting for the supervisor\u{2026}");
+    h.get_by_label("Working\u{2026}");
     set_request(
         &hs,
         SnapshotOp::Rename(snapshot_id(2)),
@@ -504,38 +493,38 @@ fn supervisor_refusals_are_explained() {
     let cases: [(Failure, &str); 6] = [
         (
             Failure::coded(ErrorCode::VmBusy, "snapshot: vm_busy: busy"),
-            "the VM is busy (a start, a stop or another operation is in progress, or one of its disks is open in another program)",
+            "the VM is busy (an operation is running or a disk is open elsewhere)",
         ),
         (
             Failure::coded(ErrorCode::ResourceLimit, "snapshot: resource_limit: space")
                 .with_detail("needed_bytes", (6u64 << 30).to_string())
                 .with_detail("free_bytes", (2u64 << 30).to_string()),
-            "not enough free space on the catalog drive. It needs about 6.0 GiB, 2.0 GiB is free and LightVM keeps a reserve.",
+            "not enough free disk space. Needs about 6.0 GiB, 2.0 GiB free (LightVM keeps a reserve).",
         ),
         (
             Failure::coded(
                 ErrorCode::StateConflict,
                 "snapshot: state_conflict: reverting to a snapshot needs the VM stopped: shut it down first",
             ),
-            "the VM is running, it must be stopped. The Snapshots page offers to shut it down normally first",
+            "the VM must be stopped first.",
         ),
         (
             Failure::coded(
                 ErrorCode::StateConflict,
                 "snapshot: state_conflict: operation cancelled by the Emergency Stop",
             ),
-            "cancelled by the Emergency Stop. Nothing was changed, the VM is as it was.",
+            "cancelled by Emergency Stop. Nothing changed.",
         ),
         (
             Failure::coded(
                 ErrorCode::Unsupported,
                 "snapshot: unsupported: no image tool",
             ),
-            "this supervisor cannot handle snapshots",
+            "the QEMU disk image tool is missing",
         ),
         (
             Failure::coded(ErrorCode::NotFound, "snapshot: not found"),
-            "the VM or the snapshot no longer exists.",
+            "the VM or snapshot no longer exists.",
         ),
     ];
     for (f, expected) in cases {
@@ -599,7 +588,7 @@ fn empty_and_unread_lists() {
         .insert(vm_id(1), lightvm_desktop::service::SnapshotList::default());
     let (mut h, hs) = harness(s);
     open_page(&mut h, "lab");
-    h.get_by_label("Reading the snapshots\u{2026}");
+    h.get_by_label("Loading\u{2026}");
     hs.update(|s| {
         s.snapshots.insert(
             vm_id(1),
@@ -618,7 +607,7 @@ fn empty_and_unread_lists() {
             Some(Failure::new("snapshots: connection closed"));
     });
     h.run_steps(4);
-    h.get_by_label("The snapshots could not be read: snapshots: connection closed");
+    h.get_by_label("Could not read snapshots: snapshots: connection closed");
 }
 
 #[test]

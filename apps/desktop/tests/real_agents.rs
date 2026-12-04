@@ -2,13 +2,14 @@
 //! (ignored by default). The UI is driven headless with `egui_kittest`; a
 //! scripted agent client speaks the real IPC with `lightvm_service::client`:
 //!
-//! 1. the user turns agent access on and pairs a client from the Agents page
-//!    (pairing file written with the user-only ACL);
+//! 1. the user turns agent access on from the Agents page; the app writes
+//!    the pairing file by itself (user-only ACL, ADR-0040);
 //! 2. the agent reads the pairing file, connects with the pairing
-//!    credential and asks for a session; the UI shows the request with the
-//!    verification code the agent received;
-//! 3. the user approves in the UI (one VM, capabilities, input handed over,
-//!    code confirmed); the agent receives the session and renews its lease;
+//!    credential and asks for a session; the UI shows the one-click
+//!    approval dialog;
+//! 3. the user allows it in one click (the requested VM, the safe
+//!    capabilities, input handed over); the agent receives the session and
+//!    renews its lease;
 //! 4. the agent takes screenshots (chunks, SHA-256 checked) and types; the
 //!    user's console input is blocked meanwhile;
 //! 5. the user takes control back, pauses, resumes and revokes from the
@@ -456,23 +457,23 @@ fn sessions_ui_with_a_real_agent_and_qemu() {
     });
     log(t0, "VM running");
 
-    // 1. Agent access on, pairing file through the dialog.
+    // 1. Agent access on: the app writes the pairing file by itself.
     click(&mut h, "Agents");
-    tap(&mut h, "Allow agents to request sessions");
+    tap(&mut h, "Allow agent requests");
     wait(&mut h, "access on", 10, |h| {
         state(h).agents.access == Some(true)
     });
     log(t0, "agent access turned on in the UI");
-    click(&mut h, "Pair a client");
-    click(&mut h, "Write pairing file");
     wait(&mut h, "pairing file", 20, |h| {
-        !matches!(state(h).agents.pairing, RequestStatus::Pending)
+        !matches!(
+            state(h).agents.pairing,
+            RequestStatus::Pending | RequestStatus::Idle
+        )
     });
     let RequestStatus::Done(pairing) = state(&h).agents.pairing else {
         panic!("pairing: {:?}", state(&h).agents.pairing)
     };
-    h.get_by_label("Pairing file ready");
-    click(&mut h, "Done");
+    h.get_by_label("Agents can connect");
     let file: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&pairing.path).unwrap()).unwrap();
     let endpoint = file["endpoint"].as_str().unwrap().to_owned();
@@ -494,7 +495,7 @@ fn sessions_ui_with_a_real_agent_and_qemu() {
     }
     log(t0, "pairing file written and read by the agent");
 
-    // 2. The agent asks for a session; the UI shows its code.
+    // 2. The agent asks for a session; the UI asks the user to allow it.
     let (cmd_tx, cmd_rx) = channel();
     let (seen_tx, seen_rx) = channel();
     let out2 = out.clone();
@@ -506,23 +507,16 @@ fn sessions_ui_with_a_real_agent_and_qemu() {
     wait(&mut h, "request in the UI", 10, |h| {
         !state(h).agents.requests.is_empty()
     });
-    h.get_by_label(&format!("Verification code {code}"));
+    h.get_by_label("Allow \u{201c}f4-ui-e2e-agent\u{201d} to use a VM?");
+    h.get_by_label("VM: f4ui-e2e");
     log(
         t0,
-        &format!("request shown in the UI with the agent's code {code}"),
+        &format!("request shown in the UI (code {code} not compared, ADR-0040)"),
     );
 
-    // 3. Approval in the UI.
-    click(&mut h, "Review the request of f4-ui-e2e-agent");
-    assert!(
-        h.get_by_label("f4ui-e2e").accesskit_node().toggled()
-            == Some(egui::accesskit::Toggled::True),
-        "requested VM preselected"
-    );
-    tap(&mut h, "Give keyboard and mouse to the agent now");
-    tap(&mut h, &format!("The agent shows the code {code}"));
+    // 3. Allowed in one click.
     let approved = Instant::now();
-    click(&mut h, "Approve the session of f4-ui-e2e-agent");
+    click(&mut h, "Allow");
     let Seen::Granted(caps) = next(&seen_rx, &mut h) else {
         panic!("not granted")
     };

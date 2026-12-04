@@ -10,7 +10,8 @@
 //!
 //! Capture (as in VMware): a click on the image captures keyboard and mouse
 //! (the click itself does not reach the guest); while captured the host
-//! pointer is confined to the window and hidden over the image, and every
+//! pointer is hidden over the image (not confined: winit pins a hidden,
+//! confined pointer to the window centre on Windows), and every
 //! key goes to the guest. Pressing and releasing `Ctrl+Alt` alone gives both
 //! back ([`RELEASE_CHORD`]); so does losing the window focus. Without capture
 //! nothing reaches the guest, not even the pointer position.
@@ -220,7 +221,7 @@ pub fn to_framebuffer(rect: egui::Rect, geom: (u32, u32), p: egui::Pos2) -> Opti
 }
 
 /// Guest pixel nearest to a screen position (clamped to the image edge):
-/// while captured the pointer may leave the image but stays in the window.
+/// while captured the pointer may leave the image.
 pub fn to_framebuffer_clamped(
     rect: egui::Rect,
     geom: (u32, u32),
@@ -470,7 +471,7 @@ impl Link {
     /// Readable text and tone.
     pub fn describe(&self) -> (String, Tone) {
         match self {
-            Self::Connecting => ("Connecting to the display…".into(), Tone::Warning),
+            Self::Connecting => ("Connecting…".into(), Tone::Warning),
             Self::Connected(_) => ("Connected".into(), Tone::Positive),
             Self::Disconnected(Some(e)) => (format!("Disconnected: {e}"), Tone::Danger),
             Self::Disconnected(None) => ("Disconnected".into(), Tone::Danger),
@@ -521,10 +522,6 @@ pub struct LiveConsole {
     had_focus: bool,
     /// Detector of [`RELEASE_CHORD`].
     release: ReleaseChord,
-    /// The host pointer is confined to the window (capture).
-    grabbed: bool,
-    /// Context the grab was requested on, to free it outside a frame.
-    grab_ctx: Option<egui::Context>,
     /// Input not sent yet, oldest first: the last batch keeps growing until
     /// it is sent (see [`INPUT_INTERVAL`]).
     pending: VecDeque<InputBatch>,
@@ -577,8 +574,6 @@ impl LiveConsole {
             input: InputState::default(),
             had_focus: false,
             release: ReleaseChord::default(),
-            grabbed: false,
-            grab_ctx: None,
             pending: VecDeque::new(),
             last_sent: None,
             synthetic: None,
@@ -756,7 +751,7 @@ impl LiveConsole {
             let _ = self.input.release_all();
             self.pending.clear();
             self.had_focus = false;
-            self.ungrab();
+            self.release.reset();
         }
         self.input_blocked = blocked;
     }
@@ -770,29 +765,6 @@ impl LiveConsole {
     pub fn release_all(&mut self) {
         let ev = self.input.release_all();
         self.queue(ev);
-    }
-
-    /// Confines the host pointer to the window while captured, frees it
-    /// otherwise (only on a change: the command is not sent every frame).
-    fn set_grab(&mut self, ctx: &egui::Context, on: bool) {
-        if self.grabbed == on {
-            return;
-        }
-        self.grabbed = on;
-        self.grab_ctx = Some(ctx.clone());
-        let mode = if on {
-            egui::CursorGrab::Confined
-        } else {
-            egui::CursorGrab::None
-        };
-        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(mode));
-    }
-
-    fn ungrab(&mut self) {
-        if let Some(ctx) = self.grab_ctx.clone() {
-            self.set_grab(&ctx, false);
-        }
-        self.release.reset();
     }
 
     /// The console has keyboard and mouse (last frame).
@@ -810,14 +782,14 @@ impl LiveConsole {
             self.release_all();
             self.had_focus = false;
         }
-        self.ungrab();
+        self.release.reset();
         self.pump_updates(ctx);
     }
 
     /// Closes the display session; returns the last batches (key releases)
     /// to send.
     pub fn close(&mut self) -> Vec<InputBatch> {
-        self.ungrab();
+        self.release.reset();
         self.release_all();
         if let Some(mut s) = self.session.take() {
             s.stop();
@@ -1000,7 +972,7 @@ impl LiveConsole {
             let (text, _) = self.link.describe();
             ui.vertical_centered(|ui| {
                 ui.add_space(24.0);
-                ui.label(egui::RichText::new("Waiting for the first screen update…").color(p.text));
+                ui.label(egui::RichText::new("Waiting for the screen…").color(p.text));
                 ui.label(egui::RichText::new(text).small().color(p.text_weak));
             });
             return action;
@@ -1055,7 +1027,9 @@ impl LiveConsole {
             self.release.reset();
         }
         self.had_focus = focused;
-        self.set_grab(&ctx, focused);
+        // No `CursorGrab::Confined`: with the pointer hidden over the image,
+        // winit (Windows) would clip it to the window centre and the guest
+        // pointer would never move.
         if focused && resp.hovered() {
             // The guest draws its own pointer.
             ctx.set_cursor_icon(egui::CursorIcon::None);
@@ -1117,22 +1091,22 @@ impl LiveConsole {
                 ui.label(egui::RichText::new(&self.target.vm_name).color(p.text));
             }
             let (text, tone) = self.link.describe();
-            theme::status(ui, &text, tone).on_hover_text(match &self.link {
-                Link::Connected(s) => format!("Per-run display ticket, security: {s}"),
-                _ => "Per-run display ticket issued by the supervisor".into(),
-            });
+            let status = theme::status(ui, &text, tone);
+            if let Link::Connected(s) = &self.link {
+                status.on_hover_text(format!("Security: {s}"));
+            }
             if self.geometry.0 > 0 {
                 ui.label(
                     egui::RichText::new(format!("{}×{}", self.geometry.0, self.geometry.1))
                         .color(p.text_weak),
                 )
-                .on_hover_text("Guest display resolution");
+                .on_hover_text("Guest resolution");
             }
             if !self.input_blocked {
                 let hint = if self.had_focus {
-                    format!("{RELEASE_CHORD} to release mouse and keyboard")
+                    format!("{RELEASE_CHORD} to release")
                 } else {
-                    "Click in the console to use mouse and keyboard".to_owned()
+                    "Click to control".to_owned()
                 };
                 ui.label(egui::RichText::new(hint).color(p.text_weak));
             }
@@ -1150,9 +1124,7 @@ impl LiveConsole {
                 egui::WidgetType::ComboBox,
                 "Guest keyboard layout",
             );
-            r.response.on_hover_text(
-                "Layout configured in the guest: keys are sent by physical position",
-            );
+            r.response.on_hover_text("Set to the guest's layout");
             if chosen != layout {
                 *action = Some(ConsoleAction::SetLayout(chosen));
             }
@@ -1173,7 +1145,7 @@ impl LiveConsole {
                 let can_shoot = self.texture.is_some();
                 if ui
                     .add_enabled(can_shoot, egui::Button::new("Screenshot"))
-                    .on_hover_text("Save the current screen as a PNG file")
+                    .on_hover_text("Save as PNG")
                     .clicked()
                 {
                     *action = Some(ConsoleAction::Screenshot);

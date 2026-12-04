@@ -20,7 +20,8 @@ use crate::service::{BaselineList, BaselineOp, BaselineRequest, Failure, Request
 use crate::theme::{self, Tone};
 
 /// Description under the page title.
-pub const DESCRIPTION: &str = "Read-only copies of the VM's disk and UEFI variables, taken with the VM off. Restoring one brings the VM back to that state.";
+pub const DESCRIPTION: &str =
+    "Read-only copies of the VM's disk, taken with the VM off. Restore one to go back.";
 
 /// Elapsed time from which the duration of a long operation is shown.
 const SHOW_ELAPSED_AFTER: Duration = Duration::from_secs(5);
@@ -124,32 +125,32 @@ pub fn error_text(op: &BaselineOp, f: &Failure) -> String {
     let msg = f.message.to_ascii_lowercase();
     match (code, f.reason()) {
         (ErrorCode::StateConflict, Some("unclean_shutdown")) => format!(
-            "{what}: the VM was not shut down cleanly last time (forced stop, Emergency Stop, crash or supervisor restart). Shut it down from the guest and try again, or confirm a baseline marked Not verified."
+            "{what}: the VM was not shut down cleanly last time. Shut it down from the guest, or confirm a Not verified baseline."
         ),
-        (ErrorCode::StateConflict, Some("baseline_referenced")) => format!(
-            "{what}: it is in use, the VM's current state is built on it. Restore another baseline first."
-        ),
-        (ErrorCode::StateConflict, Some("baseline_protected")) => format!(
-            "{what}: it is protected (it belongs to an agent session) and cannot be deleted."
-        ),
+        (ErrorCode::StateConflict, Some("baseline_referenced")) => {
+            format!("{what}: it is in use by the current state. Restore another baseline first.")
+        }
+        (ErrorCode::StateConflict, Some("baseline_protected")) => {
+            format!("{what}: it is protected (agent session).")
+        }
         (ErrorCode::StateConflict, Some("integrity")) => format!(
-            "{what}: its files were changed or are missing on the host, so LightVM will not use it. Restore another baseline, or delete this one."
+            "{what}: its files were changed or are missing. Restore another baseline or delete this one."
         ),
-        (ErrorCode::StateConflict, _) if msg.contains("emergency stop") => format!(
-            "{what}: cancelled by the Emergency Stop. Nothing was changed, the VM is as it was."
-        ),
-        (ErrorCode::StateConflict, _) if msg.contains("shutting down") => format!(
-            "{what}: cancelled because the supervisor is shutting down. Nothing was changed."
-        ),
-        (ErrorCode::StateConflict, _) if msg.contains("no disk yet") => format!(
-            "{what}: the VM has no disk yet. Start it once and install the system, then create a baseline."
-        ),
+        (ErrorCode::StateConflict, _) if msg.contains("emergency stop") => {
+            format!("{what}: cancelled by Emergency Stop. Nothing changed.")
+        }
+        (ErrorCode::StateConflict, _) if msg.contains("shutting down") => {
+            format!("{what}: the supervisor is shutting down. Nothing changed.")
+        }
+        (ErrorCode::StateConflict, _) if msg.contains("no disk yet") => {
+            format!("{what}: the VM has no disk yet. Install the system first.")
+        }
         (ErrorCode::StateConflict, _) if f.details.contains_key("state") => {
-            format!("{what}: the VM must be stopped. Stop it and try again.")
+            format!("{what}: stop the VM and try again.")
         }
         (ErrorCode::StateConflict, _) => format!("{what}: {}.", f.message),
         (ErrorCode::VmBusy, _) => format!(
-            "{what}: the VM is busy (a start, a stop or another baseline operation is in progress, or one of its disks is open in another program). Try again when it is free."
+            "{what}: the VM is busy (an operation is running or a disk is open elsewhere). Try again later."
         ),
         (ErrorCode::ResourceLimit, _) => match (
             detail("needed_bytes"),
@@ -157,32 +158,32 @@ pub fn error_text(op: &BaselineOp, f: &Failure) -> String {
             detail("budget_gib"),
         ) {
             (needed, _, Some(budget)) => format!(
-                "{what}: it would exceed the VM's storage budget of {budget} GiB{}. Delete older baselines or raise the budget in Edit.",
+                "{what}: over the VM's {budget} GiB storage budget{}. Delete old baselines or raise it in Edit.",
                 needed.map_or_else(String::new, |n| format!(
-                    " (it needs about {})",
+                    " (needs about {})",
                     format_bytes(n)
                 ))
             ),
             (Some(needed), Some(free), None) => format!(
-                "{what}: not enough free space on the catalog drive. It needs about {}, {} is free and LightVM keeps 1 GiB in reserve.",
+                "{what}: not enough free disk space. Needs about {}, {} free (LightVM keeps 1 GiB spare).",
                 format_bytes(needed),
                 format_bytes(free)
             ),
             _ => format!("{what}: not enough storage ({}).", f.message),
         },
         (ErrorCode::Unsupported, _) => format!(
-            "{what}: this supervisor cannot handle baselines (the QEMU disk image tool is missing). Check the QEMU folder in Settings."
+            "{what}: the QEMU disk image tool is missing. Check the QEMU folder in Settings."
         ),
-        (ErrorCode::NotFound, _) => format!("{what}: the VM or the baseline no longer exists."),
+        (ErrorCode::NotFound, _) => format!("{what}: the VM or baseline no longer exists."),
         (ErrorCode::InfrastructureError, _) => format!(
-            "{what}: the disk image tool or the host storage failed ({}). Nothing was changed.",
+            "{what}: disk tool or storage failed ({}). Nothing changed.",
             f.message
         ),
-        (ErrorCode::Unauthenticated, _) => format!(
-            "{what}: the connection to the supervisor was closed during the operation. Nothing was changed."
-        ),
+        (ErrorCode::Unauthenticated, _) => {
+            format!("{what}: the supervisor connection closed. Nothing changed.")
+        }
         (ErrorCode::PermissionDenied, _) => {
-            format!("{what}: this connection is not allowed to manage baselines.")
+            format!("{what}: not allowed for this connection.")
         }
         _ => format!("{what}: {}.", f.message),
     }
@@ -192,15 +193,15 @@ pub fn error_text(op: &BaselineOp, f: &Failure) -> String {
 pub fn blocked_reason(env: &BaselinesEnv<'_>) -> Option<&'static str> {
     let v = env.vm;
     if !env.active {
-        Some("The supervisor is not connected")
+        Some("Supervisor not connected")
     } else if !env.available {
-        Some("Baselines are not available: the supervisor has no QEMU disk image tool")
+        Some("Unavailable: the QEMU disk image tool is missing")
     } else if v.baselines.operation.is_some() {
-        Some("A baseline operation is in progress on this VM")
+        Some("A baseline operation is running on this VM")
     } else if env.any_pending {
-        Some("Another baseline operation is in progress")
+        Some("Another baseline operation is running")
     } else if v.state != VmState::Stopped {
-        Some("Stop the VM first: baselines are created and restored with the VM off")
+        Some("Stop the VM first")
     } else {
         None
     }
@@ -209,11 +210,11 @@ pub fn blocked_reason(env: &BaselinesEnv<'_>) -> Option<&'static str> {
 /// Why this baseline cannot be deleted, if it cannot.
 pub fn delete_refusal(b: &BaselineSummary) -> Option<&'static str> {
     if b.protected {
-        Some("Protected: it belongs to an agent session and cannot be deleted")
+        Some("Protected by an agent session")
     } else if b.current {
-        Some("The VM's current state is built on this baseline: restore another one first")
+        Some("In use by the current state: restore another first")
     } else if b.in_use {
-        Some("In use by the VM: stop it or restore another baseline first")
+        Some("In use: stop the VM or restore another first")
     } else {
         None
     }
@@ -238,10 +239,7 @@ pub fn dashboard_line(v: &VmSummary, list: Option<&BaselineList>) -> Option<Stri
             Some(l) => format!("On baseline \u{201c}{l}\u{201d}"),
             None => "On a baseline".to_owned(),
         });
-        parts.push(format!(
-            "{} of changes since the restore",
-            format_bytes(b.overlay_bytes)
-        ));
+        parts.push(format!("{} changed", format_bytes(b.overlay_bytes)));
     }
     if b.count > 0 {
         parts.push(format!(
@@ -285,15 +283,12 @@ pub fn baselines_ui(ui: &mut egui::Ui, env: &BaselinesEnv<'_>) -> Option<Baselin
         let stop = theme::danger(ui, "Emergency Stop");
         if ui
             .add_enabled(env.active, stop)
-            .on_hover_text(
-                "Immediately terminates all VMs and cancels a running baseline operation",
-            )
+            .on_hover_text("Stops all VMs now and cancels baseline operations")
             .clicked()
         {
             choice = Some(BaselineAction::EmergencyStop);
         }
-        let create_hover = blocked
-            .unwrap_or("Copy the VM's disk and UEFI variables into a new read-only baseline");
+        let create_hover = blocked.unwrap_or("Save a read-only copy of the disk");
         if button(
             ui,
             blocked.is_none(),
@@ -332,7 +327,7 @@ pub fn baselines_ui(ui: &mut egui::Ui, env: &BaselinesEnv<'_>) -> Option<Baselin
             .show(ui, |ui| {
                 caption(ui, "VM state");
                 caption(ui, "Current state");
-                caption(ui, "Changes since the restore");
+                caption(ui, "Changed since restore");
                 caption(ui, "Baselines");
                 ui.end_row();
                 let (state, tone) = vm_state(v.state);
@@ -353,15 +348,12 @@ pub fn baselines_ui(ui: &mut egui::Ui, env: &BaselinesEnv<'_>) -> Option<Baselin
                                 ))
                                 .truncate(),
                             )
-                            .on_hover_text(
-                                "The VM writes to an overlay of this baseline; the baseline itself never changes",
-                            );
+                            .on_hover_text("The baseline itself never changes");
                         });
                         ui.label(format_bytes(v.baselines.overlay_bytes));
                     }
                     None => {
-                        ui.label("Standalone disk")
-                            .on_hover_text("No baseline was ever restored on this VM");
+                        ui.label("Standalone disk");
                         ui.label("\u{2014}");
                     }
                 }
@@ -395,7 +387,7 @@ pub fn baselines_ui(ui: &mut egui::Ui, env: &BaselinesEnv<'_>) -> Option<Baselin
         if let Some(e) = &list.error {
             theme::notice(
                 ui,
-                &format!("The list could not be read: {}", e.message),
+                &format!("Could not read baselines: {}", e.message),
                 Tone::Danger,
             );
             if list.items.is_empty() {
@@ -411,7 +403,7 @@ pub fn baselines_ui(ui: &mut egui::Ui, env: &BaselinesEnv<'_>) -> Option<Baselin
             crate::empty_state(
                 ui,
                 "No baselines yet.",
-                "Install the system, shut the VM down from the guest, then choose Create baseline. Restoring it later brings the VM back to that state.",
+                "Install the system, shut down the VM, then create one.",
             );
             return;
         }
@@ -432,7 +424,7 @@ fn loading(ui: &mut egui::Ui) {
     ui.vertical_centered(|ui| {
         ui.add_space(14.0);
         ui.spinner();
-        ui.label("Reading the baselines…");
+        ui.label("Loading…");
         ui.add_space(14.0);
     });
 }
@@ -454,27 +446,15 @@ fn progress_or_outcome(ui: &mut egui::Ui, env: &BaselinesEnv<'_>) {
         let (title, body) = match op {
             StorageOperation::CreateBaseline => (
                 "Creating the baseline…",
-                "LightVM copies the whole disk and the UEFI variables, then checks and hashes the copy. For a large disk this takes several minutes.",
+                Some("A large disk can take several minutes."),
             ),
-            StorageOperation::RestoreBaseline => (
-                "Restoring the baseline…",
-                "LightVM verifies the baseline's integrity, then replaces the VM's current state with a fresh copy of it.",
-            ),
+            StorageOperation::RestoreBaseline => ("Restoring the baseline…", None),
             // A snapshot operation is shown in detail on the Snapshots page;
             // here it only occupies the VM (progress card with the generic
             // text, no outcome, because it is not a baseline operation).
-            StorageOperation::TakeSnapshot => (
-                "Taking a snapshot…",
-                "The disk of the VM is being snapshotted.",
-            ),
-            StorageOperation::RevertSnapshot => (
-                "Reverting the VM to a snapshot…",
-                "The disk of the VM is being reverted to the saved state.",
-            ),
-            StorageOperation::DeleteSnapshot => (
-                "Deleting a snapshot…",
-                "The snapshot is being removed from the disk of the VM.",
-            ),
+            StorageOperation::TakeSnapshot => ("Taking a snapshot…", None),
+            StorageOperation::RevertSnapshot => ("Reverting to a snapshot…", None),
+            StorageOperation::DeleteSnapshot => ("Deleting a snapshot…", None),
         };
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -488,11 +468,15 @@ fn progress_or_outcome(ui: &mut egui::Ui, env: &BaselinesEnv<'_>) {
                     );
                 }
             });
-            ui.add(egui::Label::new(egui::RichText::new(body).small().color(p.text_weak)).wrap());
+            if let Some(body) = body {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(body).small().color(p.text_weak)).wrap(),
+                );
+            }
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(
-                        "The VM cannot be started or changed meanwhile. There is no time limit; only the Emergency Stop cancels the operation, and then nothing is changed.",
+                        "The VM is locked until done. Only Emergency Stop cancels.",
                     )
                     .small()
                     .color(p.text_weak),
@@ -518,13 +502,9 @@ fn progress_or_outcome(ui: &mut egui::Ui, env: &BaselinesEnv<'_>) {
             ),
             Tone::Positive,
         ),
-        (RequestStatus::Done(id), BaselineOp::Restore(_)) => (
-            format!(
-                "Restored {}: the next start boots the guest from it, with a normal boot.",
-                label(*id)
-            ),
-            Tone::Positive,
-        ),
+        (RequestStatus::Done(id), BaselineOp::Restore(_)) => {
+            (format!("Restored {}.", label(*id)), Tone::Positive)
+        }
         (RequestStatus::Done(_), BaselineOp::Delete(_)) => {
             ("Baseline deleted.".to_owned(), Tone::Positive)
         }
@@ -561,26 +541,23 @@ fn baseline_row(
                             .truncate(),
                     );
                     if b.current {
-                        theme::pill(ui, "Current", Tone::Accent).on_hover_text(
-                            "The VM's current state is an overlay of this baseline",
-                        );
+                        theme::pill(ui, "Current", Tone::Accent)
+                            .on_hover_text("The VM runs on this baseline");
                     }
                     if b.clean_shutdown {
-                        theme::pill(ui, "Verified", Tone::Positive).on_hover_text(
-                            "Taken after a clean shutdown of the guest (or before any run)",
-                        );
+                        theme::pill(ui, "Verified", Tone::Positive)
+                            .on_hover_text("Taken after a clean shutdown");
                     } else {
-                        theme::pill(ui, "Not verified", Tone::Warning).on_hover_text(
-                            "Taken after a forced or unobserved stop, with your consent: the disk may hold incomplete writes",
-                        );
+                        theme::pill(ui, "Not verified", Tone::Warning)
+                            .on_hover_text("Taken after a forced stop: may hold incomplete writes");
                     }
                     if b.protected {
                         theme::pill(ui, "Protected", Tone::Neutral)
-                            .on_hover_text("Belongs to an agent session: it cannot be deleted");
+                            .on_hover_text("Agent session: cannot be deleted");
                     }
                     if b.in_use && !b.current {
                         theme::pill(ui, "In use", Tone::Neutral)
-                            .on_hover_text("Used by the VM's current run");
+                            .on_hover_text("Used by the current run");
                     }
                 });
                 let mut details = vec![
@@ -610,9 +587,7 @@ fn baseline_row(
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let refusal = delete_refusal(b);
-                let delete_hover = blocked
-                    .or(refusal)
-                    .unwrap_or("Removes this baseline from the host (asks for confirmation)");
+                let delete_hover = blocked.or(refusal).unwrap_or("Remove from the host");
                 if button(
                     ui,
                     blocked.is_none() && refusal.is_none(),
@@ -625,9 +600,7 @@ fn baseline_row(
                 {
                     *choice = Some(BaselineAction::Delete(b.baseline_id));
                 }
-                let restore_hover = blocked.unwrap_or(
-                    "Discards the VM's current state and brings it back to this baseline (asks for confirmation)",
-                );
+                let restore_hover = blocked.unwrap_or("Discards the VM's current state");
                 if button(
                     ui,
                     blocked.is_none(),
@@ -669,10 +642,7 @@ mod tests {
             .with_detail("needed_bytes", "4294967296")
             .with_detail("free_bytes", "1073741824");
         let t = error_text(&op, &f);
-        assert!(
-            t.contains("4.0 GiB") && t.contains("1.0 GiB is free"),
-            "{t}"
-        );
+        assert!(t.contains("4.0 GiB") && t.contains("1.0 GiB free"), "{t}");
         let f = Failure::new("supervisor connection closed");
         assert!(error_text(&op, &f).contains("supervisor connection closed"));
     }

@@ -684,6 +684,10 @@ fn main() -> std::process::ExitCode {
                         (info.detail, info.cpu_adapter) = glow_info(gl);
                     }
                     let mut ui = LightVmApp::new(animate);
+                    // Notification area icon (item 17); not in the smoke runs.
+                    if smoke.is_none() {
+                        ui.enable_tray();
+                    }
                     if info.degraded() {
                         ui.set_console_max_fps(DEGRADED_CONSOLE_FPS);
                     }

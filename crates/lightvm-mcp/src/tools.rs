@@ -664,7 +664,7 @@ pub struct SessionOut {
     pub state: Phase,
     /// What to do next (plain text).
     pub message: String,
-    /// Code the user compares in the app before approving.
+    /// Code of the request (kept for compatibility: nobody compares it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification_code: Option<String>,
     /// The pending request expires at this instant.
@@ -1076,7 +1076,7 @@ pub fn catalogue() -> Vec<ToolDef> {
         def::<SessionRequestParams, SessionOut>(
             "session_request",
             "session.request",
-            "Request a session from the LightVM user. Nothing is accessible before the user approves it in the LightVM app. The result carries a verification code that the app also shows next to the request; the user compares the two before approving. session_status reports the decision. The purpose is shown to the user as the session objective. Under a standing grant the user created in the app, the session is active at once (standing: true) and renewed automatically when it ends by itself.",
+            "Request a session from the LightVM user. Nothing is accessible before the user allows it in the LightVM app. session_status reports the decision. The purpose is shown to the user as the session objective. Under a standing grant the user created in the app, the session is active at once (standing: true) and renewed automatically when it ends by itself.",
             false,
             false,
         ),

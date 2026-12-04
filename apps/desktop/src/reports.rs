@@ -75,12 +75,9 @@ pub fn source_short(s: OutcomeSource) -> &'static str {
 /// Where the outcome comes from, in full (session page).
 pub fn source_long(r: &SessionReport) -> String {
     match r.outcome_source {
-        OutcomeSource::Pending => {
-            "Pending: the session is still running. Until it ends the outcome reads inconclusive."
-                .into()
-        }
+        OutcomeSource::Pending => "Pending: the session is still running.".into(),
         OutcomeSource::Termination => format!(
-            "Default from how the session ended ({}). Nobody judged it yet.",
+            "Set by how the session ended ({}). Not judged yet.",
             r.termination.map_or("ended", termination_text)
         ),
         OutcomeSource::Verifier => {
@@ -89,14 +86,14 @@ pub fn source_long(r: &SessionReport) -> String {
                 .last()
                 .and_then(|v| v.verifier.clone())
                 .unwrap_or_else(|| "automatic verifier".into());
-            format!("Decided by the automatic verifier \u{201c}{name}\u{201d}.")
+            format!("Decided by the verifier \u{201c}{name}\u{201d}.")
         }
         OutcomeSource::User => {
             let at = r
                 .verdicts
                 .last()
                 .map_or_else(String::new, |v| format!(" on {}", format_time(v.at)));
-            format!("Your verdict, recorded as decided by \u{201c}local user\u{201d}{at}.")
+            format!("Your verdict{at}.")
         }
     }
 }
@@ -194,7 +191,7 @@ pub fn history_ui(ui: &mut egui::Ui, env: &AgentsEnv<'_>, choice: &mut Option<Ag
             } else {
                 "Reports not read yet."
             },
-            "Each approved session gets a report: what the agent did, its screenshots by hash and the outcome. Reports stay until you delete them (the 100 most recent are kept).",
+            "Each approved session gets a report. The latest 100 are kept.",
         );
         return;
     }
@@ -226,7 +223,7 @@ pub fn history_ui(ui: &mut egui::Ui, env: &AgentsEnv<'_>, choice: &mut Option<Ag
                         true,
                         theme::subtle("Report"),
                         &open_report_name(&s.client_name, s.started_at),
-                        "Objective, actions, screenshots, outcome; export or delete",
+                        "Actions, screenshots and outcome",
                     ) {
                         *choice = Some(AgentAction::Details(s.session_id));
                     }
@@ -263,7 +260,7 @@ pub fn history_ui(ui: &mut egui::Ui, env: &AgentsEnv<'_>, choice: &mut Option<Ag
                     true,
                     theme::subtle("Details"),
                     &format!("Details of the session of {}", s.client_name),
-                    "Objective, limits and events of the session",
+                    "Objective, limits and events",
                 ) {
                     *choice = Some(AgentAction::Details(s.session_id));
                 }
@@ -367,11 +364,7 @@ pub fn event_text(e: &ReportEventBody) -> String {
             shot + 1,
             crate::dashboard::format_bytes(*bytes),
             short_hash(sha256),
-            if *retained {
-                ""
-            } else {
-                " \u{b7} not stored (retention limit)"
-            }
+            if *retained { "" } else { " \u{b7} not stored" }
         ),
         ReportEventBody::VmState { state, .. } => {
             format!("VM {}", crate::dashboard::vm_state(*state).0.to_lowercase())
@@ -382,7 +375,7 @@ pub fn event_text(e: &ReportEventBody) -> String {
             source_short(*source)
         ),
         ReportEventBody::Declaration { claimed_outcome } => format!(
-            "The agent declared {} (its claim, not the outcome)",
+            "The agent claimed {} (not the outcome)",
             outcome_text(*claimed_outcome).to_lowercase()
         ),
         ReportEventBody::Network { action, detail } => {
@@ -426,6 +419,23 @@ pub fn event_text(e: &ReportEventBody) -> String {
             detail.share.as_deref().unwrap_or("guest"),
             detail.bytes.unwrap_or(0)
         ),
+        ReportEventBody::InputControl { owner, by, .. } => {
+            use lightvm_proto::report::{InputControlBy, ReportInputOwner};
+            match (owner, by) {
+                (ReportInputOwner::Agent, InputControlBy::Approval) => {
+                    "Keyboard and mouse handed to the agent with the approval".into()
+                }
+                (ReportInputOwner::Agent, InputControlBy::User) => {
+                    "You gave keyboard and mouse to the agent".into()
+                }
+                (ReportInputOwner::User, _) => {
+                    "You took keyboard and mouse back from the agent".into()
+                }
+                (ReportInputOwner::OtherSession, _) => {
+                    "Keyboard and mouse given to another agent session".into()
+                }
+            }
+        }
         ReportEventBody::Note { text } => text.clone(),
     }
 }
@@ -464,7 +474,7 @@ pub fn events_grid(
                             true,
                             theme::subtle("Show"),
                             &format!("Show screenshot {}", shot + 1),
-                            "Read the stored screenshot and show it here; nothing is saved",
+                            "Show it below",
                         )
                     {
                         *choice = Some(AgentAction::ShowShot(session_id, shot));
@@ -506,10 +516,9 @@ fn action_notice(ui: &mut egui::Ui, env: &AgentsEnv<'_>, id: SessionId) {
         (RequestStatus::Done(ReportOutcome::Updated), ReportOp::Verdict(_)) => {
             ("Your verdict was recorded.".to_owned(), Tone::Positive)
         }
-        (RequestStatus::Done(ReportOutcome::Updated), _) => (
-            "The automatic check ran: its result is the outcome above.".to_owned(),
-            Tone::Positive,
-        ),
+        (RequestStatus::Done(ReportOutcome::Updated), _) => {
+            ("Automatic check done.".to_owned(), Tone::Positive)
+        }
         (RequestStatus::Done(ReportOutcome::Exported(x)), _) => (export_text(x), Tone::Positive),
         (RequestStatus::Failed(f), op) => (
             format!(
@@ -540,13 +549,13 @@ pub fn export_text(x: &crate::service::ExportDone) -> String {
                 .file_stem()
                 .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
             format!(
-                " {n} screenshot{} written to the folder {stem}-screenshots next to it.",
+                " {n} screenshot{} in {stem}-screenshots.",
                 if n == 1 { "" } else { "s" }
             )
         }
     };
     format!(
-        "Report written to {} ({}, SHA-256 {}).{shots}",
+        "Saved to {} ({}, SHA-256 {}).{shots}",
         x.path.display(),
         crate::dashboard::format_bytes(x.bytes),
         short_hash(&x.sha256)
@@ -585,10 +594,6 @@ pub fn report_sections(
             );
             plain(ui, &source_long(r));
         });
-        small(
-            ui,
-            "Distinct outcomes: passed, failed, inconclusive, cancelled, timed out, infrastructure error. It comes from how the session ended, from an automatic verifier or from your verdict, never from what the agent says.",
-        );
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -597,7 +602,7 @@ pub fn report_sections(
                 env.active && !busy,
                 egui::Button::new("Set verdict…"),
                 "Set your verdict",
-                "Record your own judgement: passed, failed or inconclusive",
+                "Passed, failed or inconclusive",
             ) {
                 *choice = Some(AgentAction::Verdict(id));
             }
@@ -608,7 +613,7 @@ pub fn report_sections(
                 egui::Button::new("Run automatic check…"),
                 "Run the automatic check",
                 if shots {
-                    "Pixel check of the LightVM test fixture on the agent's last screenshot"
+                    "Checks the agent's last screenshot"
                 } else {
                     "Needs a stored screenshot"
                 },
@@ -619,7 +624,7 @@ pub fn report_sections(
         if !r.verdicts.is_empty() {
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new("Verdict history (the last one is the outcome)")
+                egui::RichText::new("Verdict history")
                     .small()
                     .color(theme::Palette::of(ui).text_weak),
             );
@@ -646,7 +651,7 @@ pub fn report_sections(
     theme::card(ui, |ui| {
         theme::notice(
             ui,
-            "What the agent claims about its own work. It is not the outcome and LightVM does not use it to decide one.",
+            "The agent's own claim. It never sets the outcome.",
             Tone::Neutral,
         );
         ui.add_space(6.0);
@@ -683,7 +688,7 @@ pub fn report_sections(
         });
         theme::row(ui, "Network", None, |ui| {
             if r.network_endpoints.is_empty() {
-                ui.label("No network endpoints granted");
+                ui.label("None");
             } else {
                 plain(
                     ui,
@@ -693,7 +698,7 @@ pub fn report_sections(
         });
         theme::row(ui, "Time", None, |ui| {
             ui.label(format!(
-                "Approved {} \u{b7} granted until {}",
+                "Approved {} \u{b7} until {}",
                 format_time(r.started_at),
                 format_time(r.expires_at)
             ));
@@ -759,7 +764,7 @@ pub fn report_sections(
         });
         theme::row(ui, "Started from", None, |ui| match &r.baseline {
             None => {
-                ui.label("No baseline: the VM's own disk");
+                ui.label("No baseline");
             }
             Some(b) => {
                 plain(ui, &b.label);
@@ -780,14 +785,14 @@ pub fn report_sections(
         });
         theme::row(ui, "Runs", None, |ui| {
             ui.label(match r.run_ids.len() {
-                0 => "The VM did not run during the session".to_owned(),
-                1 => "1 run of the VM".to_owned(),
-                n => format!("{n} runs of the VM"),
+                0 => "None".to_owned(),
+                1 => "1 run".to_owned(),
+                n => format!("{n} runs"),
             });
         });
         theme::row(ui, "Errors", None, |ui| {
             if r.errors.is_empty() {
-                ui.label("No refused or failed call");
+                ui.label("None");
             } else {
                 let list: Vec<String> = r
                     .errors
@@ -800,10 +805,6 @@ pub fn report_sections(
         if let Some(h) = &r.report_sha256 {
             theme::row(ui, "Report", None, |ui| {
                 ui.label(format!("SHA-256 {}", short_hash(h)));
-                small(
-                    ui,
-                    "Detects changes to the stored report; it is not a seal (anyone with your account can rewrite both).",
-                );
             });
         }
     });
@@ -821,11 +822,7 @@ pub fn report_sections(
     theme::card(ui, |ui| {
         small(
             ui,
-            "Export writes the report as JSON (for tools) or Markdown (to read) to a file you choose. Typed text is never in it: only its length and SHA-256.",
-        );
-        small(
-            ui,
-            "Deleting removes the report and its stored screenshots from this computer; copies you exported are not touched. A live session's report cannot be deleted.",
+            "Typed text is never exported. Deleting keeps exported copies.",
         );
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -835,7 +832,7 @@ pub fn report_sections(
                 env.active && !busy,
                 egui::Button::new("Export…"),
                 "Export the report",
-                "Choose JSON or Markdown, then where to save it",
+                "JSON or Markdown",
             ) {
                 *choice = Some(AgentAction::Export(id));
             }
@@ -847,7 +844,7 @@ pub fn report_sections(
                 if live {
                     "The session is still running"
                 } else {
-                    "Removes the report and its stored screenshots"
+                    "Exported copies are kept"
                 },
             ) {
                 *choice = Some(AgentAction::DeleteReport(id));
@@ -874,7 +871,7 @@ fn events_ui(
     let Some(page) = reports.events.get(&id) else {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("Reading the events…");
+            ui.label("Loading events…");
         });
         return;
     };
@@ -917,15 +914,12 @@ fn events_ui(
         small(
             ui,
             &format!(
-                "{} later events were not recorded (limit of 20,000 per session).",
+                "{} later events not recorded (20,000 limit).",
                 crate::agents::thousands(u64::from(r.events_dropped))
             ),
         );
     }
-    small(
-        ui,
-        "Recorded by the LightVM supervisor, not by the agent: every agent call (refusals included), tool results, screenshots by hash and changes of state.",
-    );
+    small(ui, "Recorded by LightVM, not by the agent.");
 }
 
 fn screenshots_ui(
@@ -940,13 +934,10 @@ fn screenshots_ui(
         &match total {
             0 => "The agent took no screenshot.".to_owned(),
             _ => format!(
-                "{total} taken by the agent \u{b7} {} stored{}",
+                "{total} taken \u{b7} {} stored{}",
                 r.screenshots_retained,
                 if r.screenshots_dropped > 0 {
-                    format!(
-                        " \u{b7} {} not stored (retention limits; hash kept)",
-                        r.screenshots_dropped
-                    )
+                    format!(" \u{b7} {} not stored", r.screenshots_dropped)
                 } else {
                     String::new()
                 }
@@ -955,7 +946,7 @@ fn screenshots_ui(
     );
     small(
         ui,
-        "Screenshots can show anything that was on the guest screen, passwords included. They are kept with the report in the LightVM catalog until you delete it, and shown here only when you press Show next to one of them in the actions above; the app never saves them anywhere.",
+        "They may show anything on the guest screen, passwords included.",
     );
     let Some(shown) = env.shown.filter(|s| s.session_id == r.session_id) else {
         return;
@@ -968,7 +959,7 @@ fn screenshots_ui(
             true,
             theme::subtle("Hide"),
             "Hide the screenshot",
-            "Removes it from the screen",
+            "Nothing is deleted",
         ) {
             *choice = Some(AgentAction::HideShot);
         }
@@ -999,7 +990,7 @@ fn screenshots_ui(
         _ => {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Reading the screenshot…");
+                ui.label("Loading screenshot…");
             });
         }
     }
