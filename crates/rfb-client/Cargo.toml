@@ -12,12 +12,12 @@ publish.workspace = true
 # root Cargo.toml during F0.
 [dependencies]
 # ZRLE: persistent zlib stream per connection. Pure Rust backend (miniz_oxide).
-flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 # AF_UNIX sockets (Windows too) and TCP for VeNCrypt.
 socket2 = { version = "=0.6.5", features = ["all"] }
 # TLS for VeNCrypt X.509 with a client certificate. `ring` provider: aws-lc-rs
 # would require CMake/NASM on the build host.
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(windows)'.dependencies]
 # Alternative AF_UNIX implementation, tested against socket2 in F0-04.

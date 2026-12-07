@@ -55,7 +55,7 @@ tokio = { version = "=1.54.1", features = ["rt", "sync", "time", "macros"] }
 # SHA-256 and decoded for display (same versions as the rest of the
 # workspace; the UI never writes them to disk). `png` also encodes the
 # console screenshots.
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 png = "=0.18.1"
 
 # Native file and folder dialogs (no text field): Windows and macOS (AppKit);
