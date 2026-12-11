@@ -1173,6 +1173,16 @@ impl LightVmApp {
         &self.settings
     }
 
+    /// Remembers what an approval allows on its VM, so that the next
+    /// request for that VM offers the same access already ticked.
+    fn remember_grant(&mut self, approval: &lightvm_proto::ipc::SessionApproval) {
+        let g = agents::RememberedGrant::of(approval);
+        if self.settings.agent_grants.get(&approval.vm_id) != Some(&g) {
+            self.settings.agent_grants.insert(approval.vm_id, g);
+            self.save_settings();
+        }
+    }
+
     fn save_settings(&mut self) {
         if let Some(p) = &self.settings_path {
             self.settings_error = self
@@ -1881,6 +1891,7 @@ impl LightVmApp {
             shown: texture(self.shown_shot),
             watch: self.watch_screen,
             watch_shot: texture(watch_shot),
+            remembered: &self.settings.agent_grants,
             ..agents::AgentsEnv::new(&state, active, self.now())
         };
         let action = match self.agent_session {
@@ -2012,16 +2023,18 @@ impl LightVmApp {
             A::Review(id) => {
                 // The full form takes over from the one-click approval.
                 self.quick_dismissed.insert(id);
-                self.approve_form = state
-                    .agents
-                    .request(id)
-                    .map(|r| agents::ApproveForm::new(r, &state.vms));
+                self.approve_form = state.agents.request(id).map(|r| {
+                    let mut f = agents::ApproveForm::new(r, &state.vms);
+                    f.apply_remembered(&self.settings.agent_grants, &state.vms);
+                    f
+                });
             }
             A::CancelReview => self.approve_form = None,
             A::Approve(request_id, approval) => {
                 if let Some(f) = &mut self.approve_form {
                     f.sent = true;
                 }
+                self.remember_grant(&approval);
                 self.send(ServiceCommand::ApproveSession {
                     request_id,
                     approval,
@@ -2621,15 +2634,19 @@ impl LightVmApp {
         };
         self.quick_shown = true;
         let id = q.request_id;
-        let env = agents::AgentsEnv::new(
-            &state,
-            active,
-            self.fixed_now.unwrap_or_else(UtcTimestamp::now),
-        );
+        let env = agents::AgentsEnv {
+            remembered: &self.settings.agent_grants,
+            ..agents::AgentsEnv::new(
+                &state,
+                active,
+                self.fixed_now.unwrap_or_else(UtcTimestamp::now),
+            )
+        };
         ui.ctx().request_repaint_after(Duration::from_secs(1));
         match agents::quick_approval_ui(ui, &env, q) {
             Some(agents::QuickChoice::Allow(approval)) => {
                 q.sent = true;
+                self.remember_grant(&approval);
                 self.send(ServiceCommand::ApproveSession {
                     request_id: id,
                     approval,

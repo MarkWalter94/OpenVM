@@ -115,6 +115,10 @@ pub struct UiSettings {
     /// Agent access left on by the user: turned on again after each
     /// supervisor start, off after an Emergency Stop (ADR-0040).
     pub agent_access: bool,
+    /// Access last allowed to agents on each VM, ticked again at the next
+    /// request for that VM.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agent_grants: crate::agents::RememberedGrants,
 }
 
 impl Default for UiSettings {
@@ -128,6 +132,7 @@ impl Default for UiSettings {
             theme: crate::UiTheme::Dark,
             keyboard_layout: crate::keymap::KeyboardLayout::Us,
             agent_access: false,
+            agent_grants: Default::default(),
         }
     }
 }
@@ -997,6 +1002,23 @@ mod tests {
             theme: crate::UiTheme::Light,
             keyboard_layout: crate::keymap::KeyboardLayout::It,
             agent_access: true,
+            agent_grants: [(
+                lightvm_proto::VmId::new_v7(),
+                crate::agents::RememberedGrant {
+                    capabilities: [
+                        lightvm_proto::Capability::VmList,
+                        lightvm_proto::Capability::GuestExec,
+                    ]
+                    .into(),
+                    tools: lightvm_proto::ToolGrant {
+                        shares: [("src".to_owned(), true)].into(),
+                        ..Default::default()
+                    },
+                    give_input: true,
+                    duration_s: 4 * 60 * 60,
+                },
+            )]
+            .into(),
         };
         i.save(&p).unwrap();
         assert_eq!(UiSettings::load(&p), (i, None));
@@ -1045,6 +1067,7 @@ mod tests {
             theme: crate::UiTheme::Light,
             keyboard_layout: crate::keymap::KeyboardLayout::Us,
             agent_access: false,
+            agent_grants: Default::default(),
         };
         let (i, err) = UiSettings::load_or_legacy(&p, &legacy);
         assert!(err.is_none(), "{err:?}");

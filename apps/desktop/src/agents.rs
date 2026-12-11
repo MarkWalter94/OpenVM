@@ -34,7 +34,7 @@
 //! agent sends is interpreted: client name and purpose are labels, never
 //! links or markup. The approval form has no text field.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use egui::WidgetType;
 use lightvm_proto::ipc::{
@@ -45,6 +45,7 @@ use lightvm_proto::{
     Capability, Quotas, SessionId, SessionState, StandingGrant, StandingGrantId,
     StandingGrantState, StandingRevokeCause, UtcTimestamp, VmId,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::service::{
     AgentOp, RequestStatus, ServiceState, StandingFile, StandingOp, termination_text,
@@ -360,13 +361,60 @@ fn known_requested(req: &SessionRequestInfo, vms: &[VmSummary]) -> Vec<VmId> {
 }
 
 /// The approval form of a one-click approval on `vm`: the defaults of
-/// [`ApproveForm::new`] (nothing that can lose work), keyboard and mouse
+/// [`ApproveForm::new`] (nothing that can lose work) plus what was last
+/// allowed on that VM ([`RememberedGrant`]), keyboard and mouse
 /// handed over at once when the agent may type.
-pub fn quick_form(req: &SessionRequestInfo, vms: &[VmSummary], vm: Option<VmId>) -> ApproveForm {
+pub fn quick_form(
+    req: &SessionRequestInfo,
+    vms: &[VmSummary],
+    vm: Option<VmId>,
+    remembered: &RememberedGrants,
+) -> ApproveForm {
     let mut f = ApproveForm::new(req, vms);
     f.vm = vm;
     f.give_input = f.caps.contains(&Capability::VmInput);
+    f.apply_remembered(remembered, vms);
     f
+}
+
+/// Access last allowed to agents on each VM, kept in the UI settings.
+pub type RememberedGrants = BTreeMap<VmId, RememberedGrant>;
+
+/// No remembered access (default of [`AgentsEnv`]).
+static NO_REMEMBERED: RememberedGrants = BTreeMap::new();
+
+/// What the user last allowed an agent on a VM: offered again, already
+/// ticked, at the next request for that VM (one-click approval included),
+/// so the same access does not have to be chosen every time. Network
+/// endpoints are not kept: they belong to each request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RememberedGrant {
+    /// Capabilities allowed (guest Tools included).
+    pub capabilities: BTreeSet<Capability>,
+    /// Shared folders allowed.
+    pub tools: lightvm_proto::ToolGrant,
+    /// Keyboard and mouse handed over at once.
+    pub give_input: bool,
+    /// Duration chosen, in seconds.
+    pub duration_s: u32,
+}
+
+impl RememberedGrant {
+    /// What an approval allows, to remember.
+    pub fn of(a: &SessionApproval) -> Self {
+        Self {
+            capabilities: a
+                .capabilities
+                .iter()
+                .copied()
+                .filter(|c| *c != Capability::NetworkEndpoints)
+                .collect(),
+            tools: a.tools.clone(),
+            give_input: a.give_input,
+            duration_s: a.duration_s,
+        }
+    }
 }
 
 /// What the agent asked for and a one-click approval does not grant
@@ -429,6 +477,61 @@ impl ApproveForm {
             endpoints: BTreeSet::new(),
             tools: Default::default(),
             sent: false,
+        }
+    }
+
+    /// Ticks again what was last allowed on the chosen VM, as far as the
+    /// VM still offers it today (guest Tools and shared folders follow its
+    /// current settings). Nothing is taken away from the form.
+    pub fn apply_remembered(&mut self, remembered: &RememberedGrants, vms: &[VmSummary]) {
+        use lightvm_proto::Capability::*;
+        let Some(vm) = self.vm else {
+            return;
+        };
+        let Some(g) = remembered.get(&vm) else {
+            return;
+        };
+        let tools = vms
+            .iter()
+            .find(|v| v.vm_id == vm)
+            .map(|v| &v.config.tools)
+            .filter(|t| t.enabled);
+        // Shared folders that still exist (write only where still writable).
+        if let Some(t) = tools {
+            for (name, write) in &g.tools.shares {
+                if let Some(s) = t.shares.iter().find(|s| &s.name == name) {
+                    self.tools.shares.insert(name.clone(), *write && s.writable);
+                }
+            }
+            self.tools.usb_devices.extend(
+                g.tools
+                    .usb_devices
+                    .iter()
+                    .filter(|d| t.usb_devices.contains(*d))
+                    .cloned(),
+            );
+        }
+        let offered = |c: Capability| match c {
+            NetworkEndpoints => false,
+            GuestExec => tools.is_some_and(|t| t.guest_exec),
+            Clipboard => tools.is_some_and(|t| t.clipboard),
+            FilesTransfer => tools.is_some_and(|t| t.files_transfer),
+            UiInspect => tools.is_some_and(|t| t.ui_inspect),
+            UiAct => tools.is_some_and(|t| t.ui_act),
+            Usb => !self.tools.usb_devices.is_empty(),
+            ShareRead => !self.tools.shares.is_empty(),
+            ShareWrite => self.tools.shares.values().any(|w| *w),
+            _ => OFFERED.iter().any(|(x, _, _)| *x == c),
+        };
+        self.caps
+            .extend(g.capabilities.iter().copied().filter(|c| offered(*c)));
+        if self.caps.contains(&UiAct) {
+            self.caps.insert(UiInspect);
+            self.caps.insert(VmInput);
+        }
+        self.give_input |= g.give_input && self.caps.contains(&VmInput);
+        if DURATIONS.iter().any(|(s, _)| *s == g.duration_s) {
+            self.duration_s = g.duration_s;
         }
     }
 
@@ -562,10 +665,12 @@ pub struct AgentsEnv<'a> {
     pub watch: Option<SessionId>,
     /// That screenshot, once its index is known.
     pub watch_shot: Option<Shown<'a>>,
+    /// Access last allowed on each VM, ticked again in the approvals.
+    pub remembered: &'a RememberedGrants,
 }
 
 impl<'a> AgentsEnv<'a> {
-    /// Environment without screenshots.
+    /// Environment without screenshots or remembered access.
     pub fn new(state: &'a ServiceState, active: bool, now: UtcTimestamp) -> Self {
         Self {
             state,
@@ -574,6 +679,7 @@ impl<'a> AgentsEnv<'a> {
             shown: None,
             watch: None,
             watch_shot: None,
+            remembered: &NO_REMEMBERED,
         }
     }
 
@@ -995,7 +1101,13 @@ fn approve_form_ui(
         for v in &env.state.vms {
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(editable, |ui| {
-                    ui.radio_value(&mut f.vm, Some(v.vm_id), v.name.as_str());
+                    if ui
+                        .radio_value(&mut f.vm, Some(v.vm_id), v.name.as_str())
+                        .changed()
+                    {
+                        // What was last allowed on this VM, ticked again.
+                        f.apply_remembered(env.remembered, &env.state.vms);
+                    }
                 });
                 let (s, tone) = crate::dashboard::vm_state(v.state);
                 theme::pill(ui, s, tone);
@@ -1266,7 +1378,7 @@ pub fn quick_approval_ui(
                     });
                 }
             }
-            let f = quick_form(r, vms, vm);
+            let f = quick_form(r, vms, vm, env.remembered);
             ui.add_space(6.0);
             ui.label(egui::RichText::new("It can:").color(p.text));
             for c in &f.caps {
@@ -2770,8 +2882,147 @@ mod tests {
         // Incomplete: no VM.
         assert!(f.approval().is_none());
         // One-click: input handed over, the rest listed as not granted.
-        let q = quick_form(&req, &[], None);
+        let q = quick_form(&req, &[], None, &NO_REMEMBERED);
         assert!(q.give_input);
         assert_eq!(not_granted_text(&req, &q), "stop the VM; reset the VM");
+    }
+
+    fn vm_with_tools(vm_id: VmId, tools: lightvm_proto::ToolsConfig) -> VmSummary {
+        let name = lightvm_proto::VmName::parse("lab").unwrap();
+        VmSummary {
+            vm_id,
+            name: name.clone(),
+            state: lightvm_proto::VmState::Stopped,
+            run_id: None,
+            last_run_id: None,
+            config: lightvm_proto::VmConfig {
+                tools,
+                name,
+                guest_os: lightvm_proto::GuestOs::UbuntuLtsX86_64,
+                vcpus: 2,
+                memory_mib: 4096,
+                disk_gib: 32,
+                network: lightvm_proto::NetworkProfile::Offline,
+                endpoints: Vec::new(),
+                install_media: None,
+                data_media: None,
+                firmware: lightvm_proto::Firmware::Uefi,
+                limits: Default::default(),
+                imported: None,
+            },
+            config_revision: 1,
+            disk_used_bytes: None,
+            baselines: Default::default(),
+            snapshots: Default::default(),
+            start: Default::default(),
+            vcpu_halt: None,
+            network_refused: None,
+        }
+    }
+
+    /// What the user allowed on a VM is ticked again at the next request
+    /// for that VM, one-click approval included, as far as the VM still
+    /// offers it.
+    #[test]
+    fn last_allowed_access_is_offered_again() {
+        use lightvm_proto::Capability::*;
+        let vm = VmId::new_v7();
+        let other = VmId::new_v7();
+        let share = |name: &str, writable| lightvm_proto::ToolShare {
+            name: name.into(),
+            root: r"C:\src".into(),
+            writable,
+        };
+        let tools = lightvm_proto::ToolsConfig {
+            enabled: true,
+            guest_exec: true,
+            files_transfer: true,
+            ui_act: true,
+            ui_inspect: true,
+            shares: vec![share("src", false)],
+            ..Default::default()
+        };
+        let vms = [
+            vm_with_tools(vm, tools.clone()),
+            vm_with_tools(other, tools),
+        ];
+        let req = SessionRequestInfo {
+            request_id: 1,
+            connection_id: 1,
+            client_name: "c".into(),
+            peer_pid: None,
+            purpose: "p".into(),
+            requested_vms: vec![vm],
+            requested_capabilities: [VmList, VmStatus, VmScreenshot].into(),
+            requested_endpoints: Vec::new(),
+            verification_code: "123-456".into(),
+            requested_at: UtcTimestamp::from_unix_millis(0).unwrap(),
+            expires_at: UtcTimestamp::from_unix_millis(300_000).unwrap(),
+        };
+        // The user allowed Tools, a reset and a shared folder last time.
+        let mut first = ApproveForm::new(&req, &vms);
+        assert_eq!(first.vm, Some(vm));
+        first.caps.extend([
+            GuestExec, UiAct, UiInspect, VmInput, VmReset, ShareRead, ShareWrite,
+        ]);
+        first.tools.shares.insert("src".into(), true);
+        first.tools.shares.insert("gone".into(), false);
+        first.give_input = true;
+        first.duration_s = DURATIONS[2].0;
+        // Clipboard was allowed once, the VM no longer offers it.
+        let mut g = RememberedGrant::of(&first.approval().unwrap());
+        g.capabilities.insert(Clipboard);
+        g.capabilities.insert(NetworkEndpoints);
+        let remembered: RememberedGrants = [(vm, g)].into();
+
+        let q = quick_form(&req, &vms, Some(vm), &remembered);
+        for c in [
+            VmList,
+            VmStatus,
+            VmScreenshot,
+            GuestExec,
+            UiAct,
+            UiInspect,
+            VmInput,
+            VmReset,
+            ShareRead,
+        ] {
+            assert!(q.caps.contains(&c), "{c:?} missing: {:?}", q.caps);
+        }
+        assert!(!q.caps.contains(&Clipboard), "no longer offered by the VM");
+        assert!(!q.caps.contains(&NetworkEndpoints));
+        // The share is still there but no longer writable; "gone" is gone.
+        assert_eq!(q.tools.shares, [("src".to_owned(), false)].into());
+        assert!(!q.caps.contains(&ShareWrite));
+        assert!(q.give_input);
+        assert_eq!(q.duration_s, DURATIONS[2].0);
+        assert_eq!(not_granted_text(&req, &q), "");
+        // Another VM: only the safe defaults.
+        let o = quick_form(&req, &vms, Some(other), &remembered);
+        assert!(!o.caps.contains(&GuestExec) && !o.caps.contains(&VmReset));
+        assert_eq!(o.duration_s, DURATIONS[1].0);
+        // Tools turned off on the VM: no Tools capability comes back.
+        let off = [vm_with_tools(vm, Default::default())];
+        let f = quick_form(&req, &off, Some(vm), &remembered);
+        assert!(f.caps.iter().all(|c| !c.is_integration()), "{:?}", f.caps);
+        assert!(f.tools.shares.is_empty());
+        assert!(f.caps.contains(&VmReset));
+    }
+
+    #[test]
+    fn remembered_grant_drops_endpoints() {
+        let a = SessionApproval {
+            tools: Default::default(),
+            vm_id: VmId::new_v7(),
+            capabilities: [Capability::VmList, Capability::NetworkEndpoints].into(),
+            duration_s: 900,
+            quotas: None,
+            lease_ms: None,
+            give_input: false,
+            network_endpoints: vec!["web".into()],
+        };
+        let g = RememberedGrant::of(&a);
+        assert_eq!(g.capabilities, [Capability::VmList].into());
+        assert_eq!(g.duration_s, 900);
     }
 }
