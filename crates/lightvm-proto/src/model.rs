@@ -1159,6 +1159,11 @@ pub struct OperationRecord {
     /// Error code if `failed` or `discarded`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorCode>,
+    /// Reason of the failure, public text (no host paths), for example
+    /// "LightVM Tools package missing: ...". Kept while the service runs,
+    /// not in the catalog: absent for operations read back from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
     /// Acceptance instant.
     pub requested_at: UtcTimestamp,
     /// Instant of the last status change.

@@ -410,6 +410,7 @@ fn op_out(op: &OperationRecord) -> OperationOut {
         status: op.status,
         run_id: op.run_id,
         error_code: op.error,
+        error_message: op.error_message.clone(),
     }
 }
 
@@ -1601,6 +1602,7 @@ impl Adapter {
                 status: admission.status,
                 run_id: None,
                 error_code: None,
+                error_message: None,
             }),
             _ => Err(unexpected()),
         }

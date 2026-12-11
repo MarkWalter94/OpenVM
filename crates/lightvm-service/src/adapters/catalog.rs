@@ -457,6 +457,7 @@ impl CatalogStore for SqliteStore {
             kind,
             status: op_status(row.state),
             error: row.error_code.as_deref().and_then(from_snake),
+            error_message: None,
             requested_at: ts(&row.created_at)?,
             updated_at: ts(&row.updated_at)?,
         }))

@@ -213,6 +213,7 @@ fn models_roundtrip() {
         kind: OperationKind::Start,
         status: OperationStatus::Discarded,
         error: Some(ErrorCode::PermissionDenied),
+        error_message: Some("refused".into()),
         requested_at: ts(31),
         updated_at: ts(32),
     });

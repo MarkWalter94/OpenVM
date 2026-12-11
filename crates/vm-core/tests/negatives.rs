@@ -217,6 +217,11 @@ fn screenshot_over_byte_quota_fails_without_updating_geometry() {
     // The fake backend produces 1000 bytes: over the 999 limit.
     assert_eq!(rec.status, OperationStatus::Failed);
     assert_eq!(rec.error, Some(ErrorCode::ResourceLimit));
+    // The reason travels with the operation, for the agent.
+    assert!(
+        rec.error_message.as_deref().is_some_and(|m| !m.is_empty()),
+        "{rec:?}"
+    );
     assert_eq!(h.core.vm_status(&Caller::User, vm).unwrap().geometry, None);
 }
 

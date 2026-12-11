@@ -1157,6 +1157,221 @@ impl std::fmt::Debug for QemuVmBackend {
 }
 
 impl QemuVmBackend {
+    /// [`VmBackend::start`] without the log of a refusal.
+    fn start_run(
+        &mut self,
+        vm: &VmRecord,
+        run_id: RunId,
+        media: &[VerifiedMedia],
+    ) -> Result<(), PublicError> {
+        // F3: files of the current state for this run, if the catalog gave
+        // them (with its guard, kept until the run is released). Taken
+        // first: every early error below drops them (and the handles on the
+        // baseline, overlay and media) instead of leaving them held until
+        // the next start.
+        let current = self
+            .start_disks
+            .remove(&vm.id)
+            .filter(|(r, _)| *r == run_id)
+            .map(|(_, d)| d);
+        // Handles of the media verified for this run: kept from before the
+        // hash until the run is released (dropped here if the start fails).
+        let media_guards = self
+            .start_media
+            .remove(&vm.id)
+            .filter(|(r, _)| *r == run_id)
+            .map(|(_, g)| g)
+            .unwrap_or_default();
+        if self.exited(vm.id) {
+            // Previous run exited but never released (for example a stop that
+            // completed after the escalation timeout).
+            self.release(vm.id);
+        }
+        if self.runs.contains_key(&vm.id) {
+            return Err(PublicError::state_conflict("run already active for the VM"));
+        }
+        self.ensure_current_probe()?;
+        // ADR-0027: hardware profile of the declared guest and firmware, the
+        // newest machine of its family, accelerator probed for both.
+        let profile = profile_for(&vm.config)?;
+        let (mut caps, bundle_guard) = if vm.config.guest_os == lightvm_proto::GuestOs::Windows11X64
+        {
+            let (caps, guard) = self.windows11_capabilities()?;
+            (caps, Some(guard))
+        } else {
+            (self.caps.clone(), None)
+        };
+        let machine = machine_for(&caps, &profile)?;
+        self.ensure_profile_probe(&mut caps, &profile, &machine)?;
+        if vm.config.guest_os != lightvm_proto::GuestOs::Windows11X64 {
+            self.caps = caps.clone();
+        }
+        check_start_space(
+            ManagedPath::verify(self.setup.catalog_root.clone())
+                .and_then(|r| prepare::host_resources(&r))
+                .ok()
+                .map(|r| r.free_disk_bytes),
+        )?;
+        if let Some(budget) = vm.config.limits.storage_budget_gib {
+            let vm_dir = managed_abs(
+                &self.setup.catalog_root,
+                CatalogLayout::vm_dir(&vm.id).as_str(),
+            );
+            let primary = managed_abs(
+                &self.setup.catalog_root,
+                CatalogLayout::primary_disk(&vm.id).as_str(),
+            );
+            let used = dir_usage(&vm_dir, &primary);
+            if used > budget << 30 {
+                return Err(PublicError::resource_limit("VM storage budget exceeded")
+                    .with_detail("used_mib", (used >> 20).to_string())
+                    .with_detail("budget_gib", budget.to_string()));
+            }
+        }
+        // From here on every error path removes the private directory.
+        let private_guard = PrivateDirGuard::new(self.private_dir_for(run_id));
+        let mut paths = self.prepare(&caps, vm, run_id, media, current.as_ref(), &profile)?;
+        let tools = if vm.config.tools.enabled {
+            let binaries = crate::tools::ToolsRun::load_binaries()?;
+            let journal = ManagedPath::verify(
+                self.setup
+                    .catalog_root
+                    .join("vms")
+                    .join(vm.id.to_string())
+                    .join("tools-journal"),
+            )
+            .map_err(|e| public(&e))?;
+            prepare::restrict_to_current_user(&journal).map_err(|e| public(&e))?;
+            let t = crate::tools::ToolsRun::start(
+                vm.id,
+                run_id,
+                &vm.config.tools,
+                paths.private_dir.as_path(),
+                journal.as_path(),
+                &binaries,
+            )?;
+            paths.tools_iso = Some(
+                ManagedPath::verify(paths.private_dir.as_path().join("tools.iso"))
+                    .map_err(|e| public(&e))?,
+            );
+            Some(t)
+        } else {
+            None
+        };
+        let spec = VmLaunchSpec {
+            run_id,
+            machine,
+            profile,
+            accelerator: Accelerator::for_current_host(),
+            cpu: cpu_for(&profile, self.cpu.as_ref())?,
+            vcpus: vm.config.vcpus,
+            // Imported VMs keep the CPU topology of the source (ADR-0030).
+            cores_per_socket: vm.config.imported.and_then(|h| h.cores_per_socket),
+            memory_mib: u32::try_from(vm.config.memory_mib)
+                .map_err(|_| PublicError::resource_limit("memory out of range"))?,
+            disk: Some(DiskSpec {
+                format: DiskFormat::Qcow2,
+            }),
+            install_media: vm.config.install_media,
+            data_media: vm.config.data_media,
+            limits: job_limits(&vm.config, logical_cpus()),
+            network: match vm.config.network {
+                NetworkProfile::Offline if tools.is_some() => GuestNetwork::Supervisor,
+                NetworkProfile::Nat if tools.is_some() => GuestNetwork::NatTools,
+                NetworkProfile::Offline => GuestNetwork::None,
+                NetworkProfile::Nat => GuestNetwork::Nat,
+                NetworkProfile::Endpoints | NetworkProfile::FilteredInternet => {
+                    GuestNetwork::Supervisor
+                }
+            },
+        };
+        // Windows UEFI media on a disk without an installed system: the CD
+        // prompt is answered by the backend (read before QEMU opens the disk;
+        // an overlay of a baseline is never blank).
+        let boot_key = boot_prompt::boot_prompt_key_needed(
+            vm.config.guest_os,
+            spec.profile.firmware(),
+            boot_prompt::install_media_boots_first(&spec),
+            boot_prompt::inspect_disk(paths.disk.as_path(), paths.backing.is_some()),
+        );
+        let run = self
+            .rt
+            .block_on(QemuRun::start(
+                &caps,
+                &spec,
+                &paths,
+                self.setup.run_config.clone(),
+            ))
+            .map_err(|e| public(&e))?;
+        if spec.accelerator == Accelerator::Whpx {
+            self.relaunch.insert(
+                vm.id,
+                Relaunch {
+                    vm: vm.clone(),
+                    caps: caps.clone(),
+                    spec: spec.clone(),
+                    paths,
+                    recent: Vec::new(),
+                },
+            );
+        }
+        if boot_key {
+            crate::diag!(
+                "lightvm-service: Windows UEFI setup on a blank disk: pressing `{}` at the CD boot prompt every {:?} for {:?}",
+                boot_prompt::BOOT_PROMPT_KEY,
+                boot_prompt::BOOT_PROMPT_INTERVAL,
+                boot_prompt::BOOT_PROMPT_WINDOW
+            );
+            let presses = run.boot_prompt_keys();
+            let task = self.rt.spawn(async move {
+                let r = presses.await;
+                crate::diag!(
+                    "lightvm-service: CD boot prompt key: {} sent, {} failed, end {:?}",
+                    r.sent,
+                    r.failed,
+                    r.end
+                );
+            });
+            self.boot_keys.insert(vm.id, task);
+        }
+        // ADR-0033: the network of the run (the plan's mode, decided by the
+        // core); for the endpoint allowlist the supervisor's stack attaches
+        // to QEMU's netdev socket, with nothing allowed until the engine
+        // applies the allowed endpoints.
+        let (net, records) = super::network::setup(vm, run_id, run.net_socket(), tools.as_ref());
+        self.net_records.extend(records);
+        if let Some(n) = net {
+            self.nets.insert(vm.id, n);
+        }
+        lock(&self.registry).insert(
+            vm.id,
+            (
+                run_id,
+                run.emergency_stop_handle(),
+                tools.as_ref().map(crate::tools::ToolsRun::stop_handle),
+            ),
+        );
+        if let Some(t) = tools {
+            self.tools.insert(vm.id, t);
+        }
+        self.runs.insert(vm.id, Arc::new(run));
+        self.private_dirs.insert(vm.id, private_guard.disarm());
+        let mut held: Vec<Box<dyn Send>> = Vec::new();
+        if let Some(guard) = bundle_guard {
+            held.push(Box::new(guard));
+        }
+        if let Some(d) = current {
+            held.push(Box::new(d.guard));
+        }
+        held.extend(
+            media_guards
+                .into_iter()
+                .map(|g| Box::new(g) as Box<dyn Send>),
+        );
+        self.guards.insert(vm.id, held);
+        Ok(())
+    }
+
     /// A fresh, isolated probe of the project bundle. Ordinary profiles keep
     /// using the upstream capabilities, binary and firmware.
     pub fn windows11_capabilities(
@@ -1799,212 +2014,18 @@ impl VmBackend for QemuVmBackend {
         run_id: RunId,
         media: &[VerifiedMedia],
     ) -> Result<(), PublicError> {
-        // F3: files of the current state for this run, if the catalog gave
-        // them (with its guard, kept until the run is released). Taken
-        // first: every early error below drops them (and the handles on the
-        // baseline, overlay and media) instead of leaving them held until
-        // the next start.
-        let current = self
-            .start_disks
-            .remove(&vm.id)
-            .filter(|(r, _)| *r == run_id)
-            .map(|(_, d)| d);
-        // Handles of the media verified for this run: kept from before the
-        // hash until the run is released (dropped here if the start fails).
-        let media_guards = self
-            .start_media
-            .remove(&vm.id)
-            .filter(|(r, _)| *r == run_id)
-            .map(|(_, g)| g)
-            .unwrap_or_default();
-        if self.exited(vm.id) {
-            // Previous run exited but never released (for example a stop that
-            // completed after the escalation timeout).
-            self.release(vm.id);
-        }
-        if self.runs.contains_key(&vm.id) {
-            return Err(PublicError::state_conflict("run already active for the VM"));
-        }
-        self.ensure_current_probe()?;
-        // ADR-0027: hardware profile of the declared guest and firmware, the
-        // newest machine of its family, accelerator probed for both.
-        let profile = profile_for(&vm.config)?;
-        let (mut caps, bundle_guard) = if vm.config.guest_os == lightvm_proto::GuestOs::Windows11X64
-        {
-            let (caps, guard) = self.windows11_capabilities()?;
-            (caps, Some(guard))
-        } else {
-            (self.caps.clone(), None)
-        };
-        let machine = machine_for(&caps, &profile)?;
-        self.ensure_profile_probe(&mut caps, &profile, &machine)?;
-        if vm.config.guest_os != lightvm_proto::GuestOs::Windows11X64 {
-            self.caps = caps.clone();
-        }
-        check_start_space(
-            ManagedPath::verify(self.setup.catalog_root.clone())
-                .and_then(|r| prepare::host_resources(&r))
-                .ok()
-                .map(|r| r.free_disk_bytes),
-        )?;
-        if let Some(budget) = vm.config.limits.storage_budget_gib {
-            let vm_dir = managed_abs(
-                &self.setup.catalog_root,
-                CatalogLayout::vm_dir(&vm.id).as_str(),
-            );
-            let primary = managed_abs(
-                &self.setup.catalog_root,
-                CatalogLayout::primary_disk(&vm.id).as_str(),
-            );
-            let used = dir_usage(&vm_dir, &primary);
-            if used > budget << 30 {
-                return Err(PublicError::resource_limit("VM storage budget exceeded")
-                    .with_detail("used_mib", (used >> 20).to_string())
-                    .with_detail("budget_gib", budget.to_string()));
-            }
-        }
-        // From here on every error path removes the private directory.
-        let private_guard = PrivateDirGuard::new(self.private_dir_for(run_id));
-        let mut paths = self.prepare(&caps, vm, run_id, media, current.as_ref(), &profile)?;
-        let tools = if vm.config.tools.enabled {
-            let binaries = crate::tools::ToolsRun::load_binaries()?;
-            let journal = ManagedPath::verify(
-                self.setup
-                    .catalog_root
-                    .join("vms")
-                    .join(vm.id.to_string())
-                    .join("tools-journal"),
-            )
-            .map_err(|e| public(&e))?;
-            prepare::restrict_to_current_user(&journal).map_err(|e| public(&e))?;
-            let t = crate::tools::ToolsRun::start(
-                vm.id,
-                run_id,
-                &vm.config.tools,
-                paths.private_dir.as_path(),
-                journal.as_path(),
-                &binaries,
-            )?;
-            paths.tools_iso = Some(
-                ManagedPath::verify(paths.private_dir.as_path().join("tools.iso"))
-                    .map_err(|e| public(&e))?,
-            );
-            Some(t)
-        } else {
-            None
-        };
-        let spec = VmLaunchSpec {
-            run_id,
-            machine,
-            profile,
-            accelerator: Accelerator::for_current_host(),
-            cpu: cpu_for(&profile, self.cpu.as_ref())?,
-            vcpus: vm.config.vcpus,
-            // Imported VMs keep the CPU topology of the source (ADR-0030).
-            cores_per_socket: vm.config.imported.and_then(|h| h.cores_per_socket),
-            memory_mib: u32::try_from(vm.config.memory_mib)
-                .map_err(|_| PublicError::resource_limit("memory out of range"))?,
-            disk: Some(DiskSpec {
-                format: DiskFormat::Qcow2,
-            }),
-            install_media: vm.config.install_media,
-            data_media: vm.config.data_media,
-            limits: job_limits(&vm.config, logical_cpus()),
-            network: match vm.config.network {
-                NetworkProfile::Offline if tools.is_some() => GuestNetwork::Supervisor,
-                NetworkProfile::Nat if tools.is_some() => GuestNetwork::NatTools,
-                NetworkProfile::Offline => GuestNetwork::None,
-                NetworkProfile::Nat => GuestNetwork::Nat,
-                NetworkProfile::Endpoints | NetworkProfile::FilteredInternet => {
-                    GuestNetwork::Supervisor
-                }
-            },
-        };
-        // Windows UEFI media on a disk without an installed system: the CD
-        // prompt is answered by the backend (read before QEMU opens the disk;
-        // an overlay of a baseline is never blank).
-        let boot_key = boot_prompt::boot_prompt_key_needed(
-            vm.config.guest_os,
-            spec.profile.firmware(),
-            boot_prompt::install_media_boots_first(&spec),
-            boot_prompt::inspect_disk(paths.disk.as_path(), paths.backing.is_some()),
-        );
-        let run = self
-            .rt
-            .block_on(QemuRun::start(
-                &caps,
-                &spec,
-                &paths,
-                self.setup.run_config.clone(),
-            ))
-            .map_err(|e| public(&e))?;
-        if spec.accelerator == Accelerator::Whpx {
-            self.relaunch.insert(
-                vm.id,
-                Relaunch {
-                    vm: vm.clone(),
-                    caps: caps.clone(),
-                    spec: spec.clone(),
-                    paths,
-                    recent: Vec::new(),
-                },
-            );
-        }
-        if boot_key {
+        let r = self.start_run(vm, run_id, media);
+        if let Err(e) = &r {
+            // The operation keeps only the public message: the reason of a
+            // refused start also goes to the local log.
             crate::diag!(
-                "lightvm-service: Windows UEFI setup on a blank disk: pressing `{}` at the CD boot prompt every {:?} for {:?}",
-                boot_prompt::BOOT_PROMPT_KEY,
-                boot_prompt::BOOT_PROMPT_INTERVAL,
-                boot_prompt::BOOT_PROMPT_WINDOW
+                "lightvm-service: start of VM {} refused: {}: {}",
+                vm.config.name,
+                e.code.as_str(),
+                e.message
             );
-            let presses = run.boot_prompt_keys();
-            let task = self.rt.spawn(async move {
-                let r = presses.await;
-                crate::diag!(
-                    "lightvm-service: CD boot prompt key: {} sent, {} failed, end {:?}",
-                    r.sent,
-                    r.failed,
-                    r.end
-                );
-            });
-            self.boot_keys.insert(vm.id, task);
         }
-        // ADR-0033: the network of the run (the plan's mode, decided by the
-        // core); for the endpoint allowlist the supervisor's stack attaches
-        // to QEMU's netdev socket, with nothing allowed until the engine
-        // applies the allowed endpoints.
-        let (net, records) = super::network::setup(vm, run_id, run.net_socket(), tools.as_ref());
-        self.net_records.extend(records);
-        if let Some(n) = net {
-            self.nets.insert(vm.id, n);
-        }
-        lock(&self.registry).insert(
-            vm.id,
-            (
-                run_id,
-                run.emergency_stop_handle(),
-                tools.as_ref().map(crate::tools::ToolsRun::stop_handle),
-            ),
-        );
-        if let Some(t) = tools {
-            self.tools.insert(vm.id, t);
-        }
-        self.runs.insert(vm.id, Arc::new(run));
-        self.private_dirs.insert(vm.id, private_guard.disarm());
-        let mut held: Vec<Box<dyn Send>> = Vec::new();
-        if let Some(guard) = bundle_guard {
-            held.push(Box::new(guard));
-        }
-        if let Some(d) = current {
-            held.push(Box::new(d.guard));
-        }
-        held.extend(
-            media_guards
-                .into_iter()
-                .map(|g| Box::new(g) as Box<dyn Send>),
-        );
-        self.guards.insert(vm.id, held);
-        Ok(())
+        r
     }
 
     fn shutdown(&mut self, vm_id: VmId, run_id: RunId) -> Result<(), PublicError> {

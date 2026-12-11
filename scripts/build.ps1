@@ -95,6 +95,21 @@ $outDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path 
 $outDir = Join-Path $outDir $(if ($Release) { 'release' } else { 'debug' })
 Write-Host "==> build OK: $outDir" -ForegroundColor Green
 
+# The supervisor reads the guest Tools package from `tools` beside its own
+# executable: without it a VM with Tools does not start ("LightVM Tools
+# package missing"). It is built separately (packaging/tools/build.py); a
+# build in another target directory takes the one of target\<profile>.
+$toolsDir = Join-Path $outDir 'tools'
+$toolsSource = Join-Path (Join-Path (Join-Path $Repo 'target') (Split-Path $outDir -Leaf)) 'tools'
+if (-not (Test-Path -LiteralPath (Join-Path $toolsDir 'TOOLS.EXE'))) {
+    if ((Test-Path -LiteralPath (Join-Path $toolsSource 'TOOLS.EXE')) -and ($toolsSource -ne $toolsDir)) {
+        Copy-Item -LiteralPath $toolsSource -Destination $outDir -Recurse -Force
+        Write-Host "==> guest Tools package copied from $toolsSource"
+    } else {
+        Write-Host "==> guest Tools package missing in $toolsDir`: VMs with Tools will not start (build it with packaging/tools/build.py --output $toolsDir)" -ForegroundColor Yellow
+    }
+}
+
 if ($Run) {
     $exe = Join-Path $outDir 'lightvm-desktop.exe'
     Write-Host "==> $exe $($RunArgs -join ' ')"

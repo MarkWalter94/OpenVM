@@ -15,6 +15,13 @@
         }
       ]
     },
+    "error_message": {
+      "description": "Reason of the failure, public text (no host paths), for example\n\"LightVM Tools package missing: ...\". Kept while the service runs,\nnot in the catalog: absent for operations read back from it.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "id": {
       "description": "Identifier (idempotency key).",
       "$ref": "#/$defs/OperationId"

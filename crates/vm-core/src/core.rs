@@ -1871,6 +1871,7 @@ where
                     kind,
                     status: OperationStatus::Queued,
                     error: None,
+                    error_message: None,
                     requested_at: now,
                     updated_at: now,
                 };
@@ -2402,6 +2403,7 @@ where
             OperationStatus::Failed
         };
         p.record.error = result.as_ref().err().map(|e| e.code);
+        p.record.error_message = result.as_ref().err().map(|e| e.message.clone());
         p.record.updated_at = now;
         // A catalog error here does not undo what the backend has already
         // done: the in-memory state follows the outcome and the error is returned
@@ -2710,6 +2712,7 @@ where
             kind,
             status: OperationStatus::Forwarded,
             error: None,
+            error_message: None,
             requested_at: now,
             updated_at: now,
         };
@@ -2942,6 +2945,7 @@ where
             kind,
             status: OperationStatus::Forwarded,
             error: None,
+            error_message: None,
             requested_at: now,
             updated_at: now,
         };

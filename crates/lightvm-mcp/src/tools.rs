@@ -800,6 +800,10 @@ pub struct OperationOut {
     /// Error code if failed or discarded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<ErrorCode>,
+    /// Why it failed, in plain words (for example a start refused because
+    /// the Tools package is missing beside LightVM).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
 }
 
 /// `vm_screenshot` metadata (the image is in the image content).
