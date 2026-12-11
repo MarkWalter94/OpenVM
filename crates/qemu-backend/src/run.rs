@@ -327,10 +327,18 @@ pub(crate) fn clear_socket(path: &std::path::Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        // Removed meanwhile by someone else.
-        Err(_) if std::fs::symlink_metadata(path).is_err() => Ok(()),
+        Err(_) if gone(std::fs::symlink_metadata(path)) => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// After a failed removal: the file went away meanwhile only if reading
+/// its attributes says "not found". Any other failure means it is still
+/// there: on the AF_UNIX socket of a QEMU that did not end, reading the
+/// attributes fails too (error 1920), and taking that for "gone" made the
+/// probe reuse a name QEMU cannot unlink.
+fn gone(meta: std::io::Result<std::fs::Metadata>) -> bool {
+    matches!(meta, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Before a launch: every socket of the command removed, or the error that
@@ -1693,6 +1701,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// The 11/12/2026 case: on the leftover AF_UNIX socket even reading the
+    /// attributes fails (error 1920); that is "still there", not "gone".
+    #[test]
+    fn unreadable_leftover_is_still_there() {
+        assert!(!gone(Err(std::io::Error::from_raw_os_error(1920))));
+        assert!(!gone(Err(std::io::Error::other("x"))));
+        assert!(gone(Err(std::io::ErrorKind::NotFound.into())));
+        assert!(!gone(std::fs::symlink_metadata(std::env::temp_dir())));
     }
 
     #[test]

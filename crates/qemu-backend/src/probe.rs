@@ -1033,29 +1033,34 @@ fn next_path(word: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// Name of the probe's QMP socket in `private_dir`: the fixed
-/// [`PROBE_QMP_SOCKET`], or, when a socket left there by an earlier probe
-/// cannot be removed (the AF_UNIX socket of a QEMU that did not end resists
-/// deletion on Windows, error 1920, and QEMU then stops with "Failed to
-/// unlink socket"), a name of this probe only. Fallback sockets of earlier
-/// probes are removed first, best-effort.
+/// Name of the probe's QMP socket in `private_dir`, of this probe only: a
+/// socket left by an earlier probe can resist deletion for good (the
+/// AF_UNIX socket of a QEMU that did not end, Windows error 1920, where
+/// even reading its attributes fails) and QEMU would then stop with "Failed
+/// to unlink socket". Sockets of earlier probes, the old fixed
+/// [`PROBE_QMP_SOCKET`] included, are removed first, best-effort; a name
+/// still taken by one of them is skipped.
 pub fn probe_socket_name(private_dir: &Path, tag: &RunId) -> String {
-    remove_fallback_probe_sockets(private_dir);
-    if crate::run::clear_socket(&private_dir.join(PROBE_QMP_SOCKET)).is_ok() {
-        PROBE_QMP_SOCKET.to_owned()
-    } else {
-        fallback_probe_socket_name(tag)
+    remove_old_probe_sockets(private_dir);
+    let mut name = unique_probe_socket_name(tag);
+    for _ in 0..8 {
+        if crate::run::clear_socket(&private_dir.join(&name)).is_ok() {
+            break;
+        }
+        name = unique_probe_socket_name(&RunId::new_v7());
     }
+    name
 }
 
-/// `q<8 hex digits of the run>.sock`: as long as [`PROBE_QMP_SOCKET`], so
-/// it fits `sun_path` whenever the fixed name does.
-fn fallback_probe_socket_name(tag: &RunId) -> String {
+/// `q<last 8 hex digits of the run>.sock` (random part of the UUID v7): as
+/// long as the old [`PROBE_QMP_SOCKET`], so it fits `sun_path` whenever
+/// that did.
+fn unique_probe_socket_name(tag: &RunId) -> String {
     let id = tag.to_string();
     format!("q{}.sock", &id[id.len() - 8..])
 }
 
-fn is_fallback_probe_socket_name(name: &str) -> bool {
+fn is_unique_probe_socket_name(name: &str) -> bool {
     name.len() == PROBE_QMP_SOCKET.len()
         && name.starts_with('q')
         && name.ends_with(".sock")
@@ -1064,14 +1069,14 @@ fn is_fallback_probe_socket_name(name: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
 }
 
-fn remove_fallback_probe_sockets(dir: &Path) {
+fn remove_old_probe_sockets(dir: &Path) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     for e in rd.flatten() {
         if e.file_name()
             .to_str()
-            .is_some_and(is_fallback_probe_socket_name)
+            .is_some_and(|n| n == PROBE_QMP_SOCKET || is_unique_probe_socket_name(n))
         {
             let _ = std::fs::remove_file(e.path());
         }
@@ -2337,38 +2342,40 @@ mod tests {
     }
 
     #[test]
-    fn probe_socket_falls_back_when_the_old_one_resists() {
+    fn every_probe_has_a_socket_of_its_own() {
         let dir =
             std::env::temp_dir().join(format!("lvq-ps-{}", &RunId::new_v7().to_string()[24..]));
         std::fs::create_dir_all(&dir).unwrap();
         let tag = RunId::new_v7();
-        // Nothing left, or an ordinary leftover file: the fixed name.
-        assert_eq!(probe_socket_name(&dir, &tag), PROBE_QMP_SOCKET);
-        std::fs::write(dir.join(PROBE_QMP_SOCKET), b"").unwrap();
-        assert_eq!(probe_socket_name(&dir, &tag), PROBE_QMP_SOCKET);
-        assert!(!dir.join(PROBE_QMP_SOCKET).exists());
-        // A leftover that cannot be removed (a directory stands in for the
-        // AF_UNIX socket of a QEMU that did not end): a name of this probe,
-        // as long as the fixed one.
-        std::fs::create_dir(dir.join(PROBE_QMP_SOCKET)).unwrap();
+        // Never the fixed name: a leftover there may never go away.
         let name = probe_socket_name(&dir, &tag);
         assert_ne!(name, PROBE_QMP_SOCKET);
-        assert!(is_fallback_probe_socket_name(&name), "{name}");
+        assert!(is_unique_probe_socket_name(&name), "{name}");
         assert_eq!(name.len(), PROBE_QMP_SOCKET.len());
         assert!(tag.to_string().ends_with(&name[1..9]));
-        // Fallback sockets of earlier probes are cleaned up; other files
-        // are left alone.
-        let other = RunId::new_v7();
-        let old = fallback_probe_socket_name(&other);
+        assert_ne!(probe_socket_name(&dir, &RunId::new_v7()), name);
+        // Sockets of earlier probes (old fixed name included) are cleaned
+        // up; other files are left alone.
+        let old = unique_probe_socket_name(&RunId::new_v7());
         std::fs::write(dir.join(&old), b"").unwrap();
+        std::fs::write(dir.join(PROBE_QMP_SOCKET), b"").unwrap();
         std::fs::write(dir.join("probe.stderr.log"), b"x").unwrap();
         std::fs::write(dir.join("qnothex1.sock"), b"").unwrap();
         let _ = probe_socket_name(&dir, &tag);
         assert!(!dir.join(&old).exists());
+        assert!(!dir.join(PROBE_QMP_SOCKET).exists());
         assert!(dir.join("probe.stderr.log").exists());
         assert!(dir.join("qnothex1.sock").exists());
-        assert!(!is_fallback_probe_socket_name("qABCDEF01.sock"));
-        assert!(!is_fallback_probe_socket_name("probe-qmp.sock"));
+        // A leftover that resists (a directory stands in for the AF_UNIX
+        // socket of a QEMU that did not end), even on this probe's own
+        // name: another name, and no failure.
+        std::fs::create_dir(dir.join(PROBE_QMP_SOCKET)).unwrap();
+        std::fs::create_dir(dir.join(&name)).unwrap();
+        let other = probe_socket_name(&dir, &tag);
+        assert_ne!(other, name);
+        assert!(is_unique_probe_socket_name(&other), "{other}");
+        assert!(!is_unique_probe_socket_name("qABCDEF01.sock"));
+        assert!(!is_unique_probe_socket_name("probe-qmp.sock"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
