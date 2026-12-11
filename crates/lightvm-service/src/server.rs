@@ -1338,6 +1338,7 @@ fn note_reply(
         operation_id: p.operation_id,
         ok: true,
         error: None,
+        message: None,
         screenshot: false,
     };
     match result {
@@ -1352,6 +1353,7 @@ fn note_reply(
             {
                 rec.ok = false;
                 rec.error = op.error;
+                rec.message.clone_from(&op.error_message);
             }
         }
         Ok(ResponseBody::AgentScreenshot { screenshot, .. }) => {
@@ -1379,6 +1381,7 @@ fn note_reply(
         Err(ReplyError::Operational(e)) => {
             rec.ok = false;
             rec.error = Some(e.code);
+            rec.message = Some(e.message.clone());
         }
         Err(ReplyError::Protocol(_)) => rec.ok = false,
     }

@@ -320,14 +320,20 @@ pub fn event_text(e: &ReportEventBody) -> String {
             call,
             ok,
             error_code,
+            message,
             ..
         } => {
             let what = call_text(call);
-            match (ok, error_code) {
+            let mut s = match (ok, error_code) {
                 (true, _) => format!("Agent: {what}"),
                 (false, Some(c)) => format!("Agent: {what} \u{2014} refused ({})", c.as_str()),
                 (false, None) => format!("Agent: {what} \u{2014} failed"),
+            };
+            if let Some(m) = message.as_deref().filter(|_| !ok) {
+                s.push_str(": ");
+                s.push_str(m);
             }
+            s
         }
         ReportEventBody::Tool {
             tool,
@@ -1036,6 +1042,7 @@ mod tests {
             operation_id: None,
             ok: false,
             error_code: Some(lightvm_proto::ErrorCode::PermissionDenied),
+            message: None,
         };
         assert_eq!(
             event_text(&e),

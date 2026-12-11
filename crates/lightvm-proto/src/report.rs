@@ -172,6 +172,9 @@ pub enum ReportEventBody {
         /// Error code, if refused or failed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error_code: Option<ErrorCode>,
+        /// Why it was refused or failed (public text, bounded).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     /// Tool note of the adapter (MCP tool name and a bounded summary).
     Tool {

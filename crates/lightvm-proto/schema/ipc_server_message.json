@@ -2424,6 +2424,13 @@
               "type": "string",
               "const": "call"
             },
+            "message": {
+              "description": "Why it was refused or failed (public text, bounded).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "ok": {
               "description": "Outcome.",
               "type": "boolean"

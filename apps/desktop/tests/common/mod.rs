@@ -561,6 +561,7 @@ pub(crate) fn report_events(first: u64) -> Vec<lightvm_proto::report::ReportEven
             operation_id: None,
             ok: true,
             error_code: None,
+            message: None,
         },
         ReportEventBody::Screenshot {
             shot: 0,
@@ -578,6 +579,7 @@ pub(crate) fn report_events(first: u64) -> Vec<lightvm_proto::report::ReportEven
             operation_id: None,
             ok: false,
             error_code: Some(lightvm_proto::ErrorCode::PermissionDenied),
+            message: None,
         },
         ReportEventBody::Tool {
             tool: "vm_keyboard_type".into(),

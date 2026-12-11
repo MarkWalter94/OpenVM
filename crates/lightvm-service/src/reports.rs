@@ -78,6 +78,8 @@ pub(crate) struct CallRecord {
     pub(crate) operation_id: Option<OperationId>,
     pub(crate) ok: bool,
     pub(crate) error: Option<ErrorCode>,
+    /// Reason of a refusal or failure (public text).
+    pub(crate) message: Option<String>,
     /// Successful screenshot: its bytes are taken from the engine.
     pub(crate) screenshot: bool,
 }
@@ -499,6 +501,7 @@ impl ReportStore {
                 operation_id: c.operation_id,
                 ok: c.ok,
                 error_code: c.error,
+                message: c.message.as_deref().map(|m| plain(m, 512)),
             },
         );
         l.dirty = true;
@@ -1285,6 +1288,7 @@ pub(crate) fn event_text(b: &ReportEventBody) -> String {
             call,
             ok,
             error_code,
+            message,
             operation_id,
             run_id,
             ..
@@ -1292,6 +1296,9 @@ pub(crate) fn event_text(b: &ReportEventBody) -> String {
             let mut s = format!("call {call}: {}", if *ok { "ok" } else { "refused/failed" });
             if let Some(c) = error_code {
                 s.push_str(&format!(" ({})", c.as_str()));
+            }
+            if let Some(m) = message {
+                s.push_str(&format!(": {}", plain(m, 512)));
             }
             if let Some(o) = operation_id {
                 s.push_str(&format!(" op {o}"));
@@ -1898,6 +1905,24 @@ mod tests {
             by: By::User,
         });
         assert_eq!(text, "input: the user took control");
+    }
+
+    /// A refused start says why in `vm_logs`, not only its code.
+    #[test]
+    fn failed_call_text_carries_the_reason() {
+        let text = event_text(&ReportEventBody::Call {
+            call: "submit.start".into(),
+            vm_id: None,
+            run_id: None,
+            operation_id: None,
+            ok: false,
+            error_code: Some(ErrorCode::Unsupported),
+            message: Some("LightVM Tools package missing".into()),
+        });
+        assert_eq!(
+            text,
+            "call submit.start: refused/failed (unsupported): LightVM Tools package missing"
+        );
     }
 
     #[test]
