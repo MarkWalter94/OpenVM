@@ -642,8 +642,8 @@ pub struct LightVmApp {
     quick_approval: Option<agents::QuickApproval>,
     /// The one-click approval was drawn in the last frame.
     quick_shown: bool,
-    /// Requests whose one-click approval the user put off ("Later", Deny,
-    /// Customize…) in this app run.
+    /// Requests whose one-click approval the user put off (closed, Deny,
+    /// Customize… in AI Workspace) in this app run.
     quick_dismissed: std::collections::BTreeSet<lightvm_proto::ipc::SessionRequestId>,
     /// The remembered agent access was checked on this connection.
     access_checked: bool,
@@ -2656,12 +2656,6 @@ impl LightVmApp {
             Some(agents::QuickChoice::Deny) => {
                 self.quick_approval = None;
                 self.run_agent_action(agents::AgentAction::Deny(id), &state);
-            }
-            Some(agents::QuickChoice::Customize) => {
-                self.quick_approval = None;
-                self.agent_session = None;
-                self.section = Section::Agents;
-                self.run_agent_action(agents::AgentAction::Review(id), &state);
             }
             Some(agents::QuickChoice::Later) => {
                 self.quick_approval = None;

@@ -88,6 +88,22 @@ fn click(h: &mut Harness<'_, LightVmApp>, label: &str) {
 }
 
 /// Clicks any control (checkbox, radio, choice) by label through AccessKit.
+/// Closes the one-click dialog (Esc: the request is put off).
+fn close_dialog(h: &mut Harness<'_, LightVmApp>) {
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+}
+
+/// Closes the one-click dialog and opens the full form of the request from
+/// AI Workspace.
+fn review(h: &mut Harness<'_, LightVmApp>) {
+    close_dialog(h);
+    if h.state().section() != Section::Agents {
+        goto(h, Section::Agents);
+    }
+    click(h, &format!("Review the request of {CLIENT}"));
+}
+
 fn tap(h: &mut Harness<'_, LightVmApp>, label: &str) {
     h.get_by_label(label).click_accesskit();
     h.run_steps(2);
@@ -322,10 +338,11 @@ fn emergency_stop_turns_the_remembered_access_off() {
 fn request_is_approved_with_one_vm_and_the_chosen_limits() {
     let (app, hs) = app(with_request(true));
     let mut h = harness(app);
-    // The one-click dialog on the Dashboard; Customize… opens the full form
-    // on the AI Workspace.
+    // The one-click dialog on the Dashboard has only Allow and Deny; the
+    // full form is in AI Workspace (Customize… on the request).
     assert_eq!(h.state().quick_approval(), Some(3));
-    click(&mut h, "Customize…");
+    assert!(h.query_by_label("Customize…").is_none());
+    review(&mut h);
     assert_eq!(h.state().section(), Section::Agents);
     assert_eq!(h.state().reviewing(), Some(3));
     assert_eq!(h.state().quick_approval(), None);
@@ -450,10 +467,11 @@ fn network_endpoints_are_granted_only_when_ticked() {
     ];
     let (a1, hs) = app(s);
     let mut h = harness(a1);
-    // The one-click approval grants the endpoints asked for, and says so.
-    h.get_by_label("\u{2022} Network: sql.lan");
+    // The one-click approval grants the endpoints asked for, without a
+    // list to read.
+    assert!(h.query_by_label_contains("Network").is_none());
     assert!(h.query_by_label_contains("Not included").is_none());
-    click(&mut h, "Customize…");
+    review(&mut h);
     h.get_by_label_contains("Network: sql.lan.");
     let sql = "sql.lan \u{2192} sqlserver.corp.example:1433";
     let wcf = "wcf \u{2192} 127.0.0.1:8733";
@@ -484,7 +502,7 @@ fn network_endpoints_are_granted_only_when_ticked() {
     }];
     let (a2, _hs) = app(s);
     let mut h = harness(a2);
-    click(&mut h, "Customize…");
+    review(&mut h);
     h.get_by_label_contains("agents cannot use its NAT network");
     tap(&mut h, "ubuntu-dev");
     h.get_by_label("No endpoints in the VM settings: offline.");
@@ -496,7 +514,7 @@ fn request_can_be_denied_from_the_card_and_from_the_form() {
     let mut h = harness(app);
     goto(&mut h, Section::Agents);
     // Put off the one-click dialog: the request stays on the page.
-    click(&mut h, "Later");
+    close_dialog(&mut h);
     assert_eq!(h.state().quick_approval(), None);
     click(&mut h, &format!("Deny the request of {CLIENT}"));
     assert_eq!(actions(&hs), [ServiceCommand::DenySession(3)]);
@@ -842,11 +860,11 @@ fn new_request_is_allowed_in_one_click_from_the_dashboard() {
     h.get_by_label(ALLOW_TITLE);
     h.get_by_label("Check that the text editor saves a file in the home folder");
     h.get_by_label("VM: lab");
-    h.get_by_label("\u{2022} Take screenshots");
-    h.get_by_label("\u{2022} Use keyboard and mouse");
-    h.get_by_label_contains("It gets keyboard and mouse now.");
-    h.get_by_label("\u{2022} Reset the VM");
+    // Only Allow and Deny: no list of permissions, no boxes.
+    assert!(h.query_by_label_contains("Take screenshots").is_none());
     assert!(h.query_by_label_contains("Not included").is_none());
+    assert!(h.query_by_label("Customize…").is_none());
+    assert!(h.query_by_label("Later").is_none());
     // No code to compare, no text field.
     assert!(h.query_by_label_contains("482-913").is_none());
     assert_eq!(common::text_fields(&h), 0);
@@ -929,9 +947,9 @@ fn deny_from_the_dialog_and_one_request_at_a_time() {
     assert_eq!(h.state().quick_approval(), Some(4));
     h.get_by_label("Allow \u{201c}other-agent\u{201d} to use a VM?");
     hs.clear();
-    click(&mut h, "Later");
+    close_dialog(&mut h);
     assert_eq!(h.state().quick_approval(), None);
-    assert!(actions(&hs).is_empty(), "Later sends nothing");
+    assert!(actions(&hs).is_empty(), "closing sends nothing");
     // The indicator still says a request waits, without a code.
     h.get_by_label("Agent \u{201c}claude-desktop\u{201d} asks for a session (and 1 more)");
     // From the AI Workspace the dialog comes back on request.

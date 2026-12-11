@@ -11,7 +11,8 @@
 //!   while it is on ([`crate::pairing`]).
 //! - Pending session requests: client name and purpose as plain text, what
 //!   the agent asks for; [`quick_approval_ui`], the one-click Allow / Deny
-//!   dialog shown on any page; the full approval form ("Customize…")
+//!   dialog shown on any page (it grants everything asked for that the VM
+//!   offers); the full approval form ("Customize…" in AI Workspace)
 //!   choosing exactly one VM, capabilities with plain explanations (the
 //!   ones that can lose work marked), duration, limits, lease, input
 //!   handover; denial.
@@ -1354,7 +1355,8 @@ pub struct QuickApproval {
     pub vm: Option<VmId>,
     /// Allow was sent.
     pub sent: bool,
-    /// Give keyboard focus to "Later" (first frame).
+    /// First frame of the dialog (no button takes the keyboard focus, so
+    /// Enter never decides by accident).
     pub focus: bool,
 }
 
@@ -1373,12 +1375,10 @@ impl QuickApproval {
 /// Choice made in the one-click approval dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuickChoice {
-    /// Allow with the safe defaults.
+    /// Allow everything asked for that the VM offers.
     Allow(SessionApproval),
     /// Deny the request.
     Deny,
-    /// Open the full approval form.
-    Customize,
     /// Hide the dialog for this request (it stays in the AI Workspace).
     Later,
 }
@@ -1387,8 +1387,10 @@ pub enum QuickChoice {
 const QUICK_WIDTH: f32 = 480.0;
 
 /// The one-click approval dialog: who asks, why (plain text, bounded),
-/// the VM, what the agent will be able to do, then Allow, Deny, Later and
-/// Customize…. When the request went away after a failed Allow, only the
+/// the VM, then Allow and Deny. Allow grants everything the agent asked
+/// for that the VM offers, with no list or boxes to read (users choose
+/// in detail from AI Workspace, Customize…); closing the dialog puts the
+/// request off. When the request went away after a failed Allow, only the
 /// reason and Close remain.
 pub fn quick_approval_ui(
     ui: &egui::Ui,
@@ -1407,7 +1409,7 @@ pub fn quick_approval_ui(
         Some(RequestStatus::Failed(f)) => Some(approval_error(f)),
         _ => None,
     };
-    let focus = std::mem::replace(&mut q.focus, false);
+    q.focus = false;
     let mut choice = None;
     let modal = egui::Modal::new(egui::Id::new("lightvm_quick_approval"))
         .frame(crate::dialogs::frame(ui))
@@ -1481,57 +1483,9 @@ pub fn quick_approval_ui(
                     });
                 }
             }
+            // Everything the agent asked for that the VM offers: no list to
+            // read, no boxes to tick (the full form stays in AI Workspace).
             let f = quick_form(r, vms, vm, env.remembered);
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new("It can:").color(p.text));
-            for c in &f.caps {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("\u{2022} {}", capability_text(*c)))
-                            .color(p.text_weak),
-                    )
-                    .wrap(),
-                );
-            }
-            for (name, write) in &f.tools.shares {
-                let how = if *write { "read and write" } else { "read" };
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!(
-                            "\u{2022} Shared folder \u{201c}{name}\u{201d} ({how})"
-                        ))
-                        .color(p.text_weak),
-                    )
-                    .wrap(),
-                );
-            }
-            if !f.endpoints.is_empty() {
-                let names: Vec<&str> = f.endpoints.iter().map(String::as_str).collect();
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("\u{2022} Network: {}", names.join(", ")))
-                            .color(p.text_weak),
-                    )
-                    .wrap(),
-                );
-            }
-            let mut terms = format!(
-                "For {}. You can pause or revoke it anytime.",
-                DURATIONS
-                    .iter()
-                    .find(|(s, _)| *s == f.duration_s)
-                    .map_or("a limited time", |(_, l)| l)
-            );
-            if f.give_input {
-                terms.push_str(" It gets keyboard and mouse now.");
-            }
-            ui.add_space(4.0);
-            small(ui, &terms);
-            let not_granted = not_granted_text(r, &f);
-            if !not_granted.is_empty() {
-                ui.add_space(4.0);
-                small(ui, &format!("Not included: {not_granted}."));
-            }
             if let Some(e) = &error {
                 ui.add_space(8.0);
                 theme::notice(ui, e, Tone::Danger);
@@ -1545,49 +1499,31 @@ pub fn quick_approval_ui(
             }
             ui.add_space(16.0);
             let ready = f.approval();
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let size = egui::vec2(88.0, 0.0);
+                let allow = ui.add_enabled(
+                    env.active && !pending && ready.is_some(),
+                    theme::primary(ui, "Allow").min_size(size),
+                );
+                let allow = if vm.is_none() {
+                    allow.on_disabled_hover_text("Choose a VM first")
+                } else {
+                    allow
+                };
+                if allow.clicked()
+                    && let Some(a) = ready.clone()
+                {
+                    choice = Some(QuickChoice::Allow(a));
+                }
                 if ui
-                    .add_enabled(!pending, egui::Button::new("Customize…"))
-                    .on_hover_text("Choose VM, actions and duration")
+                    .add_enabled(
+                        env.active && !pending,
+                        theme::danger(ui, "Deny").min_size(size),
+                    )
                     .clicked()
                 {
-                    choice = Some(QuickChoice::Customize);
+                    choice = Some(QuickChoice::Deny);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let size = egui::vec2(88.0, 0.0);
-                    let allow = ui.add_enabled(
-                        env.active && !pending && ready.is_some(),
-                        theme::primary(ui, "Allow").min_size(size),
-                    );
-                    let allow = if vm.is_none() {
-                        allow.on_disabled_hover_text("Choose a VM first")
-                    } else {
-                        allow
-                    };
-                    if allow.clicked()
-                        && let Some(a) = ready.clone()
-                    {
-                        choice = Some(QuickChoice::Allow(a));
-                    }
-                    if ui
-                        .add_enabled(
-                            env.active && !pending,
-                            theme::danger(ui, "Deny").min_size(size),
-                        )
-                        .clicked()
-                    {
-                        choice = Some(QuickChoice::Deny);
-                    }
-                    let later = ui
-                        .add_enabled(!pending, egui::Button::new("Later").min_size(size))
-                        .on_hover_text("Keep it in AI Workspace");
-                    if focus {
-                        later.request_focus();
-                    }
-                    if later.clicked() {
-                        choice = Some(QuickChoice::Later);
-                    }
-                });
             });
         });
     if choice.is_none() && !pending && modal.should_close() {

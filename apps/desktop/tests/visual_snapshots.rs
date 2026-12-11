@@ -659,7 +659,7 @@ fn snapshot_agents_approval_form() {
     let (mut app, _hs) = agents_app(true, None);
     app.set_section(Section::Agents);
     let mut h = harness(app, egui::vec2(1100.0, 1700.0));
-    h.get_by_role_and_label(Role::Button, "Customize…")
+    h.get_by_role_and_label(Role::Button, "Review the request of claude-desktop")
         .click_accesskit();
     h.run();
     h.snapshot("agents_approval_form");

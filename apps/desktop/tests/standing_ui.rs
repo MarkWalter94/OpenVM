@@ -351,7 +351,9 @@ fn ordinary_approval_form_offers_snapshot_restore_and_logs() {
     let (a, hs) = app(s);
     let mut h = harness(a);
     goto(&mut h, Section::Agents);
-    click(&mut h, "Customize…");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    click(&mut h, "Review the request of claude-desktop");
     for text in [
         "Create baselines (VM off)",
         "Restore baselines (VM off)",
