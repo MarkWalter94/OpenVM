@@ -342,10 +342,10 @@ fn request_is_approved_with_one_vm_and_the_chosen_limits() {
     assert!(enabled(&h, &approve));
     assert!(checked(&h, "lab"));
     assert!(!checked(&h, "ubuntu-dev"));
-    // Requested: screen and input yes, reset not (it can lose work).
+    // Everything requested is ticked, reset too (Customize narrows it).
     assert!(checked(&h, "Take screenshots"));
     assert!(checked(&h, "Use keyboard and mouse"));
-    assert!(!checked(&h, "Reset the VM"));
+    assert!(checked(&h, "Reset the VM"));
     assert!(!checked(&h, "Stop the VM"));
     assert_eq!(
         h.query_all_by_label("Can lose unsaved work").count(),
@@ -354,10 +354,10 @@ fn request_is_approved_with_one_vm_and_the_chosen_limits() {
     );
     assert_eq!(common::text_fields(&h), 0);
 
-    // Choices: other VM, reset too, input now, 4 hours, small limits, 5 s.
+    // Choices: other VM, 4 hours, small limits, 5 s; input handed over
+    // at once as in the one-click approval.
     tap(&mut h, "ubuntu-dev");
-    tap(&mut h, "Reset the VM");
-    tap(&mut h, "Give control now");
+    assert!(checked(&h, "Give control now"));
     tap(&mut h, "4 hours");
     tap(&mut h, "Small");
     tap(&mut h, "5 s");
@@ -450,15 +450,15 @@ fn network_endpoints_are_granted_only_when_ticked() {
     ];
     let (a1, hs) = app(s);
     let mut h = harness(a1);
-    // The one-click approval never grants endpoints: it says so.
-    h.get_by_label("Not included: reset the VM; network endpoints sql.lan.");
+    // The one-click approval grants the endpoints asked for, and says so.
+    h.get_by_label("\u{2022} Network: sql.lan");
+    assert!(h.query_by_label_contains("Not included").is_none());
     click(&mut h, "Customize…");
     h.get_by_label_contains("Network: sql.lan.");
     let sql = "sql.lan \u{2192} sqlserver.corp.example:1433";
     let wcf = "wcf \u{2192} 127.0.0.1:8733";
-    assert!(!checked(&h, sql), "never ticked by default");
-    assert!(!checked(&h, wcf));
-    tap(&mut h, sql);
+    assert!(checked(&h, sql), "asked for: ticked");
+    assert!(!checked(&h, wcf), "not asked for");
     h.get_by_label("Ticked endpoints receive whatever the guest sends.");
     click(&mut h, &format!("Approve the session of {CLIENT}"));
     let sent: Vec<SessionApproval> = actions(&hs)
@@ -803,8 +803,8 @@ fn agents_page_without_supervisor_explains_why() {
 const ALLOW_TITLE: &str = "Allow \u{201c}claude-desktop\u{201d} to use a VM?";
 
 /// The approval the one-click Allow sends for `session_request` on `vm`:
-/// list, status, screen and input (reset can lose work), keyboard and
-/// mouse handed over, the default duration, limits and lease.
+/// everything asked for (list, status, screen, input and reset), keyboard
+/// and mouse handed over, the default duration, limits and lease.
 fn safe_approval(vm: lightvm_proto::VmId) -> SessionApproval {
     SessionApproval {
         tools: Default::default(),
@@ -812,6 +812,7 @@ fn safe_approval(vm: lightvm_proto::VmId) -> SessionApproval {
         capabilities: [
             Capability::VmList,
             Capability::VmStatus,
+            Capability::VmReset,
             Capability::VmScreenshot,
             Capability::VmInput,
         ]
@@ -844,7 +845,8 @@ fn new_request_is_allowed_in_one_click_from_the_dashboard() {
     h.get_by_label("\u{2022} Take screenshots");
     h.get_by_label("\u{2022} Use keyboard and mouse");
     h.get_by_label_contains("It gets keyboard and mouse now.");
-    h.get_by_label("Not included: reset the VM.");
+    h.get_by_label("\u{2022} Reset the VM");
+    assert!(h.query_by_label_contains("Not included").is_none());
     // No code to compare, no text field.
     assert!(h.query_by_label_contains("482-913").is_none());
     assert_eq!(common::text_fields(&h), 0);

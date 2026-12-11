@@ -2026,6 +2026,7 @@ impl LightVmApp {
                 self.approve_form = state.agents.request(id).map(|r| {
                     let mut f = agents::ApproveForm::new(r, &state.vms);
                     f.apply_remembered(&self.settings.agent_grants, &state.vms);
+                    f.apply_requested(r, &state.vms);
                     f
                 });
             }

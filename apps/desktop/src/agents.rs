@@ -360,10 +360,11 @@ fn known_requested(req: &SessionRequestInfo, vms: &[VmSummary]) -> Vec<VmId> {
         .collect()
 }
 
-/// The approval form of a one-click approval on `vm`: the defaults of
-/// [`ApproveForm::new`] (nothing that can lose work) plus what was last
-/// allowed on that VM ([`RememberedGrant`]), keyboard and mouse
-/// handed over at once when the agent may type.
+/// The approval form of a one-click approval on `vm`: everything the agent
+/// asked for that the VM offers ([`ApproveForm::apply_requested`]: guest
+/// Tools, shared folders and network endpoints included), plus what was
+/// last allowed on that VM ([`RememberedGrant`]), keyboard and mouse
+/// handed over at once when the agent may type. Customize narrows it.
 pub fn quick_form(
     req: &SessionRequestInfo,
     vms: &[VmSummary],
@@ -374,7 +375,31 @@ pub fn quick_form(
     f.vm = vm;
     f.give_input = f.caps.contains(&Capability::VmInput);
     f.apply_remembered(remembered, vms);
+    f.apply_requested(req, vms);
     f
+}
+
+/// Shared folders named in the request: the MCP server appends them to the
+/// purpose as ` [shares requested: src, out (write)]`; name and whether
+/// writing was asked.
+pub fn requested_shares(purpose: &str) -> Vec<(String, bool)> {
+    const TAG: &str = "[shares requested: ";
+    let Some(list) = purpose
+        .rfind(TAG)
+        .map(|i| &purpose[i + TAG.len()..])
+        .and_then(|s| s.strip_suffix(']'))
+    else {
+        return Vec::new();
+    };
+    list.split(", ")
+        .filter_map(|s| {
+            let (name, write) = match s.strip_suffix(" (write)") {
+                Some(n) => (n, true),
+                None => (s, false),
+            };
+            lightvm_proto::valid_tool_name(name).then(|| (name.to_owned(), write))
+        })
+        .collect()
 }
 
 /// Access last allowed to agents on each VM, kept in the UI settings.
@@ -417,14 +442,20 @@ impl RememberedGrant {
     }
 }
 
-/// What the agent asked for and a one-click approval does not grant
-/// (capabilities that can lose work, guest Tools, network endpoints), in
-/// plain words; empty when nothing is left out.
+/// What the agent asked for and the approval does not grant (what the VM
+/// does not offer: guest Tools off in its settings, unknown shared folders
+/// or endpoints), in plain words; empty when nothing is left out.
 pub fn not_granted_text(req: &SessionRequestInfo, f: &ApproveForm) -> String {
     let mut parts: Vec<String> = req
         .requested_capabilities
         .iter()
-        .filter(|c| !f.caps.contains(c) && **c != Capability::NetworkEndpoints)
+        .filter(|c| {
+            !f.caps.contains(c)
+                && !matches!(
+                    **c,
+                    Capability::NetworkEndpoints | Capability::ShareRead | Capability::ShareWrite
+                )
+        })
         .map(|c| {
             // "Reset the VM" → "reset the VM".
             let t = capability_text(*c);
@@ -434,13 +465,29 @@ pub fn not_granted_text(req: &SessionRequestInfo, f: &ApproveForm) -> String {
             })
         })
         .collect();
-    if !req.requested_endpoints.is_empty() {
-        parts.push(format!(
-            "network endpoints {}",
-            req.requested_endpoints.join(", ")
-        ));
+    let shares: Vec<String> = requested_shares(&req.purpose)
+        .into_iter()
+        .filter(|(n, w)| f.tools.shares.get(n).is_none_or(|g| *w && !g))
+        .map(|(n, w)| if w { format!("{n} (write)") } else { n })
+        .collect();
+    if !shares.is_empty() {
+        parts.push(format!("shared folders {}", shares.join(", ")));
+    }
+    let endpoints: Vec<&str> = req
+        .requested_endpoints
+        .iter()
+        .filter(|e| !f.endpoints.contains(&endpoint_key(e)))
+        .map(String::as_str)
+        .collect();
+    if !endpoints.is_empty() {
+        parts.push(format!("network endpoints {}", endpoints.join(", ")));
     }
     parts.join("; ")
+}
+
+/// Endpoint name as [`lightvm_proto::NetworkEndpoint::key`] normalizes it.
+fn endpoint_key(name: &str) -> String {
+    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
 }
 
 impl ApproveForm {
@@ -477,6 +524,60 @@ impl ApproveForm {
             endpoints: BTreeSet::new(),
             tools: Default::default(),
             sent: false,
+        }
+    }
+
+    /// Ticks everything `req` asks for that the chosen VM offers today: its
+    /// capabilities (those that can lose work too), the guest Tools its
+    /// settings allow, the shared folders named in the request (writing
+    /// where asked and the folder is writable) and the network endpoints it
+    /// names. Nothing is taken away from the form.
+    pub fn apply_requested(&mut self, req: &SessionRequestInfo, vms: &[VmSummary]) {
+        use lightvm_proto::Capability::*;
+        let Some(v) = self.vm.and_then(|id| vms.iter().find(|v| v.vm_id == id)) else {
+            return;
+        };
+        let tools = Some(&v.config.tools).filter(|t| t.enabled);
+        if let Some(t) = tools {
+            for (name, write) in requested_shares(&req.purpose) {
+                if let Some(s) = t.shares.iter().find(|s| s.name == name) {
+                    let w = self.tools.shares.entry(name).or_insert(false);
+                    *w |= write && s.writable;
+                }
+            }
+        }
+        if !self.tools.shares.is_empty() {
+            self.caps.insert(ShareRead);
+        }
+        if self.tools.shares.values().any(|w| *w) {
+            self.caps.insert(ShareWrite);
+        }
+        let offered = |c: Capability| match c {
+            GuestExec => tools.is_some_and(|t| t.guest_exec),
+            Clipboard => tools.is_some_and(|t| t.clipboard),
+            FilesTransfer => tools.is_some_and(|t| t.files_transfer),
+            UiInspect => tools.is_some_and(|t| t.ui_inspect),
+            UiAct => tools.is_some_and(|t| t.ui_act),
+            _ => OFFERED.iter().any(|(x, _, _)| *x == c),
+        };
+        self.caps.extend(
+            req.requested_capabilities
+                .iter()
+                .copied()
+                .filter(|c| offered(*c)),
+        );
+        if self.caps.contains(&UiAct) {
+            self.caps.insert(UiInspect);
+            self.caps.insert(VmInput);
+        }
+        self.give_input |= self.caps.contains(&VmInput);
+        if v.config.network != lightvm_proto::NetworkProfile::Offline {
+            for e in &req.requested_endpoints {
+                let key = endpoint_key(e);
+                if v.config.endpoints.iter().any(|x| x.key() == key) {
+                    self.endpoints.insert(key);
+                }
+            }
         }
     }
 
@@ -1105,8 +1206,10 @@ fn approve_form_ui(
                         .radio_value(&mut f.vm, Some(v.vm_id), v.name.as_str())
                         .changed()
                     {
-                        // What was last allowed on this VM, ticked again.
+                        // What was last allowed on this VM and what the
+                        // agent asks for, ticked.
                         f.apply_remembered(env.remembered, &env.state.vms);
+                        f.apply_requested(r, &env.state.vms);
                     }
                 });
                 let (s, tone) = crate::dashboard::vm_state(v.state);
@@ -1385,6 +1488,28 @@ pub fn quick_approval_ui(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(format!("\u{2022} {}", capability_text(*c)))
+                            .color(p.text_weak),
+                    )
+                    .wrap(),
+                );
+            }
+            for (name, write) in &f.tools.shares {
+                let how = if *write { "read and write" } else { "read" };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "\u{2022} Shared folder \u{201c}{name}\u{201d} ({how})"
+                        ))
+                        .color(p.text_weak),
+                    )
+                    .wrap(),
+                );
+            }
+            if !f.endpoints.is_empty() {
+                let names: Vec<&str> = f.endpoints.iter().map(String::as_str).collect();
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("\u{2022} Network: {}", names.join(", ")))
                             .color(p.text_weak),
                     )
                     .wrap(),
@@ -2918,6 +3043,93 @@ mod tests {
             vcpu_halt: None,
             network_refused: None,
         }
+    }
+
+    /// One-click approval grants everything the agent asked for that the
+    /// VM offers: guest Tools, shared folders (writing where asked and
+    /// allowed), network endpoints, capabilities that can lose work.
+    #[test]
+    fn allow_grants_everything_asked_that_the_vm_offers() {
+        use lightvm_proto::Capability::*;
+        let vm = VmId::new_v7();
+        let share = |name: &str, writable| lightvm_proto::ToolShare {
+            name: name.into(),
+            root: r"C:\src".into(),
+            writable,
+        };
+        let tools = lightvm_proto::ToolsConfig {
+            enabled: true,
+            guest_exec: true,
+            files_transfer: true,
+            ui_inspect: true,
+            shares: vec![share("src", false), share("out", true)],
+            ..Default::default()
+        };
+        let mut v = vm_with_tools(vm, tools);
+        v.config.network = lightvm_proto::NetworkProfile::Endpoints;
+        v.config.endpoints = vec![lightvm_proto::NetworkEndpoint {
+            name: "sql.lan".into(),
+            host: "192.168.1.5".into(),
+            port: 1433,
+            virtual_ip: lightvm_proto::FIRST_ENDPOINT_IP,
+            aliases: Vec::new(),
+        }];
+        let vms = [v];
+        let req = SessionRequestInfo {
+            request_id: 1,
+            connection_id: 1,
+            client_name: "c".into(),
+            peer_pid: None,
+            purpose: "build [shares requested: src (write), out (write), nope]".into(),
+            requested_vms: vec![vm],
+            requested_capabilities: [
+                VmList,
+                VmScreenshot,
+                VmReset,
+                GuestExec,
+                FilesTransfer,
+                Clipboard,
+                ShareRead,
+                ShareWrite,
+                NetworkEndpoints,
+            ]
+            .into(),
+            requested_endpoints: vec!["SQL.lan.".into(), "web.lan".into()],
+            verification_code: "123-456".into(),
+            requested_at: UtcTimestamp::from_unix_millis(0).unwrap(),
+            expires_at: UtcTimestamp::from_unix_millis(300_000).unwrap(),
+        };
+        let q = quick_form(&req, &vms, Some(vm), &RememberedGrants::new());
+        for c in [
+            VmList,
+            VmStatus,
+            VmScreenshot,
+            VmReset,
+            GuestExec,
+            FilesTransfer,
+            ShareRead,
+            ShareWrite,
+        ] {
+            assert!(q.caps.contains(&c), "{c:?} missing: {:?}", q.caps);
+        }
+        assert!(!q.caps.contains(&Clipboard), "off in the VM settings");
+        // "src" is read-only in the settings, "nope" does not exist.
+        assert_eq!(
+            q.tools.shares,
+            [("out".to_owned(), true), ("src".to_owned(), false)].into()
+        );
+        assert_eq!(q.endpoints, ["sql.lan".to_owned()].into());
+        let a = q.approval().unwrap();
+        assert!(a.capabilities.contains(&NetworkEndpoints));
+        assert_eq!(
+            not_granted_text(&req, &q),
+            "use the guest clipboard; shared folders src (write), nope; network endpoints web.lan"
+        );
+        assert_eq!(
+            requested_shares("x [shares requested: a, b (write)]"),
+            vec![("a".to_owned(), false), ("b".to_owned(), true)]
+        );
+        assert!(requested_shares("no hint").is_empty());
     }
 
     /// What the user allowed on a VM is ticked again at the next request
