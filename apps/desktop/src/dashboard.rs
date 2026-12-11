@@ -53,6 +53,18 @@ pub fn start_refused_outcome(reason: &str) -> String {
     format!("Last action: start refused. {reason}")
 }
 
+/// Notice under the supervisor summary when the service is connected but
+/// found no accelerator and knows why.
+fn accelerator_notice(state: &ServiceState) -> Option<&str> {
+    if !state.connected || state.accelerator.is_some() {
+        return None;
+    }
+    state
+        .accelerator_problem
+        .as_deref()
+        .filter(|p| !p.is_empty())
+}
+
 /// Actions that ask for a confirmation before being sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confirm {
@@ -665,6 +677,11 @@ pub fn dashboard_with_qemu_ui(
         ui.add_space(8.0);
         theme::notice(ui, &state.connection, Tone::Danger);
     }
+    // Why acceleration is "not detected" (QEMU's reason from the probe).
+    if let Some(problem) = accelerator_notice(state) {
+        ui.add_space(8.0);
+        theme::notice(ui, problem, Tone::Warning);
+    }
     if let Some(reason) = no_qemu {
         ui.add_space(8.0);
         theme::notice(ui, reason, Tone::Warning);
@@ -721,6 +738,25 @@ pub fn dashboard_with_qemu_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accelerator_problem_is_shown_only_when_relevant() {
+        let why = "hardware accelerator not available: verification of WHPX not completed";
+        let mut s = ServiceState {
+            connected: true,
+            accelerator_problem: Some(why.into()),
+            ..ServiceState::default()
+        };
+        assert_eq!(accelerator_notice(&s), Some(why));
+        s.accelerator = Some("whpx".into());
+        assert_eq!(accelerator_notice(&s), None);
+        s.accelerator = None;
+        s.connected = false;
+        assert_eq!(accelerator_notice(&s), None);
+        s.connected = true;
+        s.accelerator_problem = None;
+        assert_eq!(accelerator_notice(&s), None);
+    }
 
     #[test]
     fn sizes_are_readable() {

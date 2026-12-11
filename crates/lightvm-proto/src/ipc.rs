@@ -1431,6 +1431,10 @@ pub struct Capabilities {
     pub backend: String,
     /// Available accelerator, if detected.
     pub accelerator: Option<String>,
+    /// Why no accelerator was detected, when the backend knows (for
+    /// example QEMU's message from the probe; no host paths).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accelerator_problem: Option<String>,
     /// Byte limit per frame.
     pub max_frame_bytes: u32,
     /// Active policy on UI loss.
@@ -2594,6 +2598,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.parent_loss_policy, ParentLossPolicy::KillVms);
+        assert_eq!(c.accelerator_problem, None);
+        // Absent from the JSON when there is nothing to say.
+        assert!(
+            !serde_json::to_string(&c)
+                .unwrap()
+                .contains("accelerator_problem")
+        );
     }
 
     #[test]

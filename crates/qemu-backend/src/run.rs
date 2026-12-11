@@ -307,13 +307,42 @@ impl Launched {
 /// Removes orphan sockets (QEMU does not delete them after a forced stop or a
 /// startup error, F0-02 §4.3).
 fn remove_sockets(cmd: &QemuCommand) {
-    let _ = std::fs::remove_file(cmd.qmp_socket.as_path());
-    if let Some(v) = &cmd.vnc_socket {
-        let _ = std::fs::remove_file(v.as_path());
+    for s in sockets(cmd) {
+        let _ = std::fs::remove_file(s);
     }
-    if let Some(t) = &cmd.tpm {
-        let _ = std::fs::remove_file(t.socket.as_path());
+}
+
+/// Sockets the command makes QEMU and swtpm create.
+fn sockets(cmd: &QemuCommand) -> impl Iterator<Item = &std::path::Path> {
+    std::iter::once(cmd.qmp_socket.as_path())
+        .chain(cmd.vnc_socket.as_ref().map(ManagedPath::as_path))
+        .chain(cmd.tpm.as_ref().map(|t| t.socket.as_path()))
+}
+
+/// Removes a socket left by an earlier process; `Ok` also when there is
+/// none. An error means the file is still there: QEMU would then stop with
+/// "Failed to unlink socket ...: Invalid argument" (seen on Windows with
+/// the AF_UNIX socket of a QEMU that did not end: error 1920).
+pub(crate) fn clear_socket(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        // Removed meanwhile by someone else.
+        Err(_) if std::fs::symlink_metadata(path).is_err() => Ok(()),
+        Err(e) => Err(e),
     }
+}
+
+/// Before a launch: every socket of the command removed, or the error that
+/// names the one left behind (instead of QEMU's generic "Invalid argument").
+fn clear_sockets(cmd: &QemuCommand) -> Result<()> {
+    for s in sockets(cmd) {
+        clear_socket(s).map_err(|error| BackendError::StaleSocket {
+            path: s.to_path_buf(),
+            error,
+        })?;
+    }
+    Ok(())
 }
 
 /// Maximum wait for the swtpm control socket.
@@ -452,7 +481,7 @@ pub(crate) async fn launch(
             "the run's private directory does not exist",
         ));
     }
-    remove_sockets(cmd);
+    clear_sockets(cmd)?;
     let container = new_container(&cmd.limits)?;
     // A TPM lifeline also owns the job. Merely dropping this function's Arc
     // cannot kill it on an early QEMU failure; every error must kill the job.
@@ -1646,6 +1675,67 @@ impl Drop for QemuRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Empty directory under the system temporary folder, removed on drop.
+    pub(crate) struct TempDir(pub(crate) std::path::PathBuf);
+
+    impl TempDir {
+        pub(crate) fn new(tag: &str) -> Self {
+            // Short name: the socket paths must stay within `sun_path`.
+            let id = RunId::new_v7().to_string();
+            let p = std::env::temp_dir().join(format!("lvq-{tag}-{}", &id[id.len() - 12..]));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn stale_sockets_are_removed_or_named() {
+        let dir = TempDir::new("sock");
+        let sock = dir.0.join("s.sock");
+        // Nothing there, or an ordinary leftover file: removed.
+        assert!(clear_socket(&sock).is_ok());
+        std::fs::write(&sock, b"").unwrap();
+        assert!(clear_socket(&sock).is_ok());
+        assert!(!sock.exists());
+        // Something `remove_file` cannot delete (stand-in for the AF_UNIX
+        // socket of a QEMU that did not end): the error names the socket.
+        std::fs::create_dir(&sock).unwrap();
+        assert!(clear_socket(&sock).is_err());
+        let private = ManagedPath::verify(dir.0.clone()).unwrap();
+        let qmp = private.join_file("s.sock").unwrap();
+        let cmd = crate::cmdline::build_probe_command(
+            ManagedPath::verify(dir.0.join("qemu.exe")).unwrap(),
+            &crate::cmdline::MachineType::versioned("pc-q35-11.1").unwrap(),
+            &crate::cmdline::ProbeFirmware::SeaBios(
+                ManagedPath::verify(dir.0.join("bios.bin")).unwrap(),
+            ),
+            crate::cmdline::Accelerator::Whpx,
+            &crate::cmdline::CpuModel::nominal("qemu64").unwrap(),
+            private,
+            &RunId::new_v7(),
+            "s.sock",
+        )
+        .unwrap();
+        assert_eq!(cmd.qmp_socket, qmp);
+        let e = clear_sockets(&cmd).unwrap_err();
+        assert!(matches!(&e, BackendError::StaleSocket { path, .. } if path == &sock));
+        let public = e.to_public();
+        assert!(public.message.contains("s.sock"), "{}", public.message);
+        assert!(
+            !public.message.contains(&*dir.0.to_string_lossy()),
+            "no host path in the public message: {}",
+            public.message
+        );
+        std::fs::remove_dir(&sock).unwrap();
+        assert!(clear_sockets(&cmd).is_ok());
+    }
 
     #[test]
     fn only_reset_causes_are_cold_reboots() {

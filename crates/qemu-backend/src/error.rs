@@ -7,6 +7,7 @@
 
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
 
 use lightvm_proto::{ErrorCode, PublicError};
 
@@ -65,6 +66,15 @@ pub enum BackendError {
     Timeout(&'static str),
     /// I/O error.
     Io(io::Error),
+    /// A socket left by an earlier QEMU cannot be removed: QEMU would fail
+    /// with "Failed to unlink socket" (an AF_UNIX socket of a process that
+    /// did not end can resist deletion on Windows).
+    StaleSocket {
+        /// Socket path.
+        path: PathBuf,
+        /// Removal error.
+        error: io::Error,
+    },
 }
 
 impl BackendError {
@@ -92,7 +102,8 @@ impl BackendError {
             | Self::UnexpectedNetwork(_)
             | Self::Qmp(_)
             | Self::Timeout(_)
-            | Self::Io(_) => ErrorCode::InfrastructureError,
+            | Self::Io(_)
+            | Self::StaleSocket { .. } => ErrorCode::InfrastructureError,
         }
     }
 
@@ -125,6 +136,12 @@ impl BackendError {
             Self::ResourceLimit(m) => format!("limit exceeded: {m}"),
             Self::Timeout(what) => format!("timed out: {what}"),
             Self::Io(_) => "QEMU backend I/O error".to_owned(),
+            Self::StaleSocket { path, .. } => format!(
+                "the socket {} left by an earlier QEMU cannot be removed: end the QEMU \
+                 process still holding it, or restart Windows",
+                path.file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+            ),
         };
         let retryable = matches!(self, Self::VmBusy(_) | Self::Timeout(_));
         PublicError::new(code, msg).with_retryable(retryable)
@@ -165,6 +182,11 @@ impl fmt::Display for BackendError {
             Self::ResourceLimit(m) => write!(f, "limit exceeded: {m}"),
             Self::Timeout(what) => write!(f, "timed out: {what}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::StaleSocket { path, error } => write!(
+                f,
+                "socket {} left by an earlier QEMU not removed: {error}",
+                path.display()
+            ),
         }
     }
 }

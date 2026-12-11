@@ -88,6 +88,12 @@ pub trait Backend: Send + 'static {
     fn name(&self) -> String;
     /// Detected accelerator, if any.
     fn accelerator(&self) -> Option<String>;
+    /// Why no accelerator was detected (public text, no host paths), when
+    /// the backend knows: shown by the Dashboard and added to a refused
+    /// start instead of the bare "capability not available on this host".
+    fn accelerator_problem(&self) -> Option<String> {
+        None
+    }
     /// Emergency Stop handler, callable outside the supervisor thread.
     fn emergency_handle(&self) -> Arc<dyn EmergencyStop>;
     /// Stops agent sessions: no new forwarding, the agent queue is discarded.
@@ -569,6 +575,25 @@ impl std::fmt::Debug for Command {
             Self::VmwareConverted(_) => write!(f, "VmwareConverted"),
         }
     }
+}
+
+/// A start refused because the host has no accelerator says why, when the
+/// backend knows (for example QEMU's own message from the probe), instead of
+/// the bare "capability not available on this host". Other errors are
+/// returned unchanged.
+pub(crate) fn explain_missing_accelerator(
+    mut e: PublicError,
+    problem: Option<&str>,
+) -> PublicError {
+    let start_unsupported = e.code == ErrorCode::Unsupported
+        && e.details
+            .as_ref()
+            .and_then(|d| d.get("capability"))
+            .is_some_and(|c| c == lightvm_proto::Capability::VmStart.as_str());
+    if let Some(problem) = problem.filter(|p| start_unsupported && !p.is_empty()) {
+        e.message = format!("{}: {problem}", e.message);
+    }
+    e
 }
 
 /// Error for a credential or connection that is no longer valid.
@@ -2163,6 +2188,7 @@ impl SupervisorThread {
                 protocol_versions: SUPPORTED_PROTOCOL_VERSIONS.to_vec(),
                 backend: self.backend.name(),
                 accelerator: self.backend.accelerator(),
+                accelerator_problem: self.backend.accelerator_problem(),
                 max_frame_bytes: self.max_frame,
                 host: self.engine.host_capacity(),
                 parent_loss_policy: *self
@@ -2367,7 +2393,12 @@ impl SupervisorThread {
                 r
             }
         };
-        r.map_err(ReplyError::Operational)
+        r.map_err(|e| {
+            ReplyError::Operational(explain_missing_accelerator(
+                e,
+                self.backend.accelerator_problem().as_deref(),
+            ))
+        })
     }
 }
 

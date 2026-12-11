@@ -162,6 +162,9 @@ pub trait ManagedPaths: Send + Sync {
 /// Fixed names of the files created by the backend in the managed directories.
 pub mod names {
     pub(crate) const QMP_SOCKET: &str = "qmp.sock";
+    /// QMP socket of the accelerator probe (see
+    /// [`crate::probe::probe_socket_name`] for the fallback name).
+    pub const PROBE_QMP_SOCKET: &str = "probe-qmp.sock";
     pub(crate) const VNC_SOCKET: &str = "vnc.sock";
     pub(crate) const STDOUT: &str = "qemu.stdout.log";
     pub(crate) const STDERR: &str = "qemu.stderr.log";

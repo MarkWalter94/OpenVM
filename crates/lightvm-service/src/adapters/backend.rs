@@ -581,9 +581,11 @@ fn probe_caps(
         &cfg,
     ));
     if !caps.accelerator.is_available() {
+        // Local log: the full detail (paths included), which the public
+        // message abbreviates.
         crate::diag!(
             "lightvm-service: accelerator not available: {}",
-            caps.accelerator.public_message()
+            caps.accelerator
         );
     }
     Ok((caps, machine, nominal))
@@ -646,6 +648,10 @@ pub fn probe(setup: QemuSetup) -> Result<(QemuHost, QemuVmBackend, HostCapacity)
             .accelerator
             .is_available()
             .then(|| Accelerator::for_current_host().qemu_name().to_owned()),
+        // The probe's reason (QEMU's message, host paths reduced to file
+        // names), not just "not detected".
+        accelerator_problem: (!caps.accelerator.is_available())
+            .then(|| caps.accelerator.public_message()),
         registry: registry.clone(),
         priority_killed: priority_killed.clone(),
         emergency_timeout: setup.emergency_timeout,
@@ -2555,6 +2561,8 @@ impl BackendPort for QemuVmBackend {
 pub struct QemuHost {
     version: String,
     accelerator: Option<String>,
+    /// Why the accelerator probe failed (public text).
+    accelerator_problem: Option<String>,
     registry: Registry,
     priority_killed: PriorityKilled,
     emergency_timeout: Duration,
@@ -2619,6 +2627,9 @@ impl Backend for QemuHost {
     }
     fn accelerator(&self) -> Option<String> {
         self.accelerator.clone()
+    }
+    fn accelerator_problem(&self) -> Option<String> {
+        self.accelerator_problem.clone()
     }
     fn emergency_handle(&self) -> Arc<dyn EmergencyStop> {
         Arc::new(QemuEmergency {

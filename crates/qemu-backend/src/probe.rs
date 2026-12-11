@@ -23,6 +23,7 @@ use crate::cmdline::{
 };
 use crate::error::{BackendError, Result};
 use crate::paths::ManagedPath;
+use crate::paths::names::PROBE_QMP_SOCKET;
 use crate::qmp::QmpConfig;
 use lightvm_proto::RunId;
 
@@ -260,11 +261,33 @@ impl AcceleratorStatus {
                         format!("verification of {a} not completed")
                     }
                 };
+                // QEMU's own words (or the probe's), so that the real cause
+                // reaches the user; host paths reduced to file names.
+                let said = match reason {
+                    UnavailableReason::InitFailed { stderr }
+                    | UnavailableReason::IncompatibleConfiguration { stderr } => stderr,
+                    UnavailableReason::ProbeFailed { detail } => detail,
+                    UnavailableReason::NotCompiled { .. }
+                    | UnavailableReason::WrongAccelerator { .. } => "",
+                };
+                let said = redact_host_paths(said.trim());
+                let said = if said.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (QEMU: {said})")
+                };
+                // The Hypervisor Platform hint would mislead when the probe
+                // stopped for another reason (for example a leftover socket).
+                let hint = match reason {
+                    UnavailableReason::ProbeFailed { .. } if !said.is_empty() => "",
+                    _ => accel_hint(*accelerator),
+                };
                 format!(
-                    "hardware accelerator not available: {what}. Launch refused: no \
-                     fallback to TCG emulation. {}",
-                    accel_hint(*accelerator)
+                    "hardware accelerator not available: {what}{said}. Launch refused: no \
+                     fallback to TCG emulation. {hint}"
                 )
+                .trim_end()
+                .to_owned()
             }
         }
     }
@@ -955,6 +978,106 @@ pub fn stderr_excerpt(stderr: &str) -> String {
     s
 }
 
+/// Host paths in a QEMU message reduced to their last component, for the
+/// public messages (no host paths, ROADMAP 6.3):
+/// `unix:C:/Users/u/p/probe-qmp.sock,server=on` becomes
+/// `unix:probe-qmp.sock,server=on`.
+pub fn redact_host_paths(s: &str) -> String {
+    s.split(' ').map(redact_word).collect::<Vec<_>>().join(" ")
+}
+
+fn redact_word(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut rest = word;
+    while let Some((start, end)) = next_path(rest) {
+        let path = &rest[start..end];
+        let name = &path[path.rfind(['/', '\\']).map_or(0, |i| i + 1)..];
+        out.push_str(&rest[..start]);
+        // A file name says what QEMU was working on; a last component
+        // without an extension may be a folder, even a user name cut at a
+        // space ("C:/Users/John Smith/...").
+        out.push_str(if name.contains('.') { name } else { "…" });
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Byte range of the first path in a word: a drive path (`C:/`, `C:\`), or
+/// a piece with at least two separators (a Unix path, or the tail of a path
+/// cut at a space). Pieces end at QEMU's option delimiters.
+fn next_path(word: &str) -> Option<(usize, usize)> {
+    let b = word.as_bytes();
+    let is_sep = |c: u8| c == b'/' || c == b'\\';
+    let is_delim = |c: u8| {
+        matches!(
+            c,
+            b',' | b':' | b'=' | b';' | b'\'' | b'"' | b'(' | b')' | b'[' | b']'
+        )
+    };
+    let mut i = 0;
+    while i < b.len() {
+        let drive =
+            b.len() >= i + 3 && b[i].is_ascii_alphabetic() && b[i + 1] == b':' && is_sep(b[i + 2]);
+        let from = if drive { i + 2 } else { i };
+        let end = b[from..]
+            .iter()
+            .position(|&c| is_delim(c))
+            .map_or(b.len(), |p| from + p);
+        let seps = b[i..end].iter().filter(|&&c| is_sep(c)).count();
+        if seps >= 2 || (drive && seps >= 1) {
+            return Some((i, end));
+        }
+        i = end + 1;
+    }
+    None
+}
+
+/// Name of the probe's QMP socket in `private_dir`: the fixed
+/// [`PROBE_QMP_SOCKET`], or, when a socket left there by an earlier probe
+/// cannot be removed (the AF_UNIX socket of a QEMU that did not end resists
+/// deletion on Windows, error 1920, and QEMU then stops with "Failed to
+/// unlink socket"), a name of this probe only. Fallback sockets of earlier
+/// probes are removed first, best-effort.
+pub fn probe_socket_name(private_dir: &Path, tag: &RunId) -> String {
+    remove_fallback_probe_sockets(private_dir);
+    if crate::run::clear_socket(&private_dir.join(PROBE_QMP_SOCKET)).is_ok() {
+        PROBE_QMP_SOCKET.to_owned()
+    } else {
+        fallback_probe_socket_name(tag)
+    }
+}
+
+/// `q<8 hex digits of the run>.sock`: as long as [`PROBE_QMP_SOCKET`], so
+/// it fits `sun_path` whenever the fixed name does.
+fn fallback_probe_socket_name(tag: &RunId) -> String {
+    let id = tag.to_string();
+    format!("q{}.sock", &id[id.len() - 8..])
+}
+
+fn is_fallback_probe_socket_name(name: &str) -> bool {
+    name.len() == PROBE_QMP_SOCKET.len()
+        && name.starts_with('q')
+        && name.ends_with(".sock")
+        && name.as_bytes()[1..9]
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+}
+
+fn remove_fallback_probe_sockets(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        if e.file_name()
+            .to_str()
+            .is_some_and(is_fallback_probe_socket_name)
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Execution
 // ---------------------------------------------------------------------------
@@ -1515,6 +1638,7 @@ pub async fn probe_accelerator(
     };
     // Every probe is a distinct run with its own `run_id`.
     let tag = RunId::new_v7();
+    let qmp_name = probe_socket_name(private_dir.as_path(), &tag);
     let cmd = match build_probe_command(
         caps.qemu_system.clone(),
         machine,
@@ -1523,6 +1647,7 @@ pub async fn probe_accelerator(
         cpu,
         private_dir.clone(),
         &tag,
+        &qmp_name,
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -2159,10 +2284,92 @@ mod tests {
         };
         let m = s.public_message();
         assert!(m.contains("WHPX") && m.contains("TCG"), "{m}");
+        // QEMU's reason reaches the user, without the executable prefix.
+        assert!(m.contains("(QEMU: WHPX: No accelerator found"), "{m}");
+        assert!(!m.contains("qemu-system-x86_64.exe"), "{m}");
+        assert!(m.contains("Windows Hypervisor Platform"), "{m}");
+    }
+
+    /// The 11/12/2026 case: a probe socket left by an earlier QEMU that
+    /// could not be removed. The user sees QEMU's reason, not a generic
+    /// "not detected", and no host path.
+    #[test]
+    fn stale_socket_probe_failure_reaches_the_user() {
+        let stderr = "qemu-system-x86_64.exe: -qmp unix:C:/Users/someone/AppData/Local/LightVM/catalog/p/probe/probe-qmp.sock,server=on,wait=off: Failed to unlink socket C:/Users/someone/AppData/Local/LightVM/catalog/p/probe/probe-qmp.sock: Invalid argument\n";
+        let reason = classify_accel_stderr(Accelerator::Whpx, stderr);
+        assert!(matches!(reason, UnavailableReason::ProbeFailed { .. }));
+        let m = AcceleratorStatus::Unavailable {
+            accelerator: Accelerator::Whpx,
+            reason,
+        }
+        .public_message();
         assert!(
-            !m.contains("No accelerator found"),
-            "no stderr in the public message"
+            m.contains(
+                "(QEMU: -qmp unix:probe-qmp.sock,server=on,wait=off: Failed to unlink socket \
+                 probe-qmp.sock: Invalid argument)"
+            ),
+            "{m}"
         );
+        assert!(!m.contains("someone") && !m.contains("C:/"), "{m}");
+        // Not the Hypervisor Platform hint: that is not the problem here.
+        assert!(!m.contains("Hypervisor Platform"), "{m}");
+        assert!(m.ends_with("no fallback to TCG emulation."), "{m}");
+    }
+
+    #[test]
+    fn host_paths_redacted() {
+        for (input, want) in [
+            ("plain text, no path", "plain text, no path"),
+            ("read I/O error", "read I/O error"),
+            (
+                r"open C:\Users\u\disk.qcow2: denied",
+                "open disk.qcow2: denied",
+            ),
+            ("unix:C:/a/b/q.sock,server=on", "unix:q.sock,server=on"),
+            ("file=/home/u/x.img,if=none", "file=x.img,if=none"),
+            // Path cut at a space in the user name.
+            ("C:/Users/John Smith/catalog/p/s.sock:", "… s.sock:"),
+            ("a=C:/x/y.raw,b=D:\\z\\w", "a=y.raw,b=…"),
+            ("ünïcode C:/é/ü.iso", "ünïcode ü.iso"),
+        ] {
+            assert_eq!(redact_host_paths(input), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn probe_socket_falls_back_when_the_old_one_resists() {
+        let dir =
+            std::env::temp_dir().join(format!("lvq-ps-{}", &RunId::new_v7().to_string()[24..]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tag = RunId::new_v7();
+        // Nothing left, or an ordinary leftover file: the fixed name.
+        assert_eq!(probe_socket_name(&dir, &tag), PROBE_QMP_SOCKET);
+        std::fs::write(dir.join(PROBE_QMP_SOCKET), b"").unwrap();
+        assert_eq!(probe_socket_name(&dir, &tag), PROBE_QMP_SOCKET);
+        assert!(!dir.join(PROBE_QMP_SOCKET).exists());
+        // A leftover that cannot be removed (a directory stands in for the
+        // AF_UNIX socket of a QEMU that did not end): a name of this probe,
+        // as long as the fixed one.
+        std::fs::create_dir(dir.join(PROBE_QMP_SOCKET)).unwrap();
+        let name = probe_socket_name(&dir, &tag);
+        assert_ne!(name, PROBE_QMP_SOCKET);
+        assert!(is_fallback_probe_socket_name(&name), "{name}");
+        assert_eq!(name.len(), PROBE_QMP_SOCKET.len());
+        assert!(tag.to_string().ends_with(&name[1..9]));
+        // Fallback sockets of earlier probes are cleaned up; other files
+        // are left alone.
+        let other = RunId::new_v7();
+        let old = fallback_probe_socket_name(&other);
+        std::fs::write(dir.join(&old), b"").unwrap();
+        std::fs::write(dir.join("probe.stderr.log"), b"x").unwrap();
+        std::fs::write(dir.join("qnothex1.sock"), b"").unwrap();
+        let _ = probe_socket_name(&dir, &tag);
+        assert!(!dir.join(&old).exists());
+        assert!(dir.join("probe.stderr.log").exists());
+        assert!(dir.join("qnothex1.sock").exists());
+        assert!(!is_fallback_probe_socket_name("qABCDEF01.sock"));
+        assert!(!is_fallback_probe_socket_name("probe-qmp.sock"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Fake QEMU distribution (two "binaries" and the firmware files) and

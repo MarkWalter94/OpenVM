@@ -1510,7 +1510,9 @@ fn push_cdrom(
 /// Minimal command for the accelerator probe: paused VM with the machine and
 /// firmware kind of the profile to verify (OVMF code read-only as `pflash0`
 /// without variables, or SeaBIOS with `-bios`), without disks, without
-/// display, QMP in the private directory.
+/// display, QMP in the private directory on the socket `qmp_name`
+/// ([`crate::probe::probe_socket_name`]).
+#[allow(clippy::too_many_arguments)]
 pub fn build_probe_command(
     program: ManagedPath,
     machine: &MachineType,
@@ -1519,8 +1521,9 @@ pub fn build_probe_command(
     cpu: &CpuModel,
     private_dir: ManagedPath,
     tag: &RunId,
+    qmp_name: &str,
 ) -> Result<QemuCommand> {
-    let qmp_socket = private_dir.join_file("probe-qmp.sock")?;
+    let qmp_socket = private_dir.join_file(qmp_name)?;
     qmp_socket.check_socket_len("qmp_socket")?;
     let proto = check_block_protocol("file")?;
     let mut a = Args(Vec::with_capacity(24));
@@ -2346,12 +2349,21 @@ pub(crate) mod tests {
                 },
                 p.private_dir(&run).unwrap(),
                 &run,
+                names::PROBE_QMP_SOCKET,
             )
             .unwrap();
             audit_args(&cmd.args).unwrap();
             assert!(cmd.vnc_socket.is_none());
             let s = strs(&cmd);
             let j = s.join(" ");
+            assert!(j.contains(&format!(
+                "-qmp unix:{},server=on,wait=off",
+                p.private_dir(&run)
+                    .unwrap()
+                    .join_file("probe-qmp.sock")
+                    .unwrap()
+                    .qemu_value()
+            )));
             assert!(!j.contains("pflash1"), "the probe has no variables");
             match fw {
                 ProbeFirmware::UefiAarch64(_) => {

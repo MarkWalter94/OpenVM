@@ -766,3 +766,41 @@ fn vcpu_halt_is_reported_audited_and_cleared_by_a_reset() {
         Ok(ServiceEvent::VmState { vm_id, state: VmState::Running }) if vm_id == vm
     ));
 }
+
+/// The 11/12/2026 case: a start refused for lack of an accelerator carries
+/// the probe's reason; other errors, and the same error without a known
+/// reason, are unchanged.
+#[test]
+fn refused_start_says_why_there_is_no_accelerator() {
+    let refused = || {
+        PublicError::unsupported("capability not available on this host")
+            .with_detail("capability", lightvm_proto::Capability::VmStart.as_str())
+    };
+    let why = "hardware accelerator not available: verification of WHPX not completed \
+               (QEMU: Failed to unlink socket probe-qmp.sock: Invalid argument)";
+    let e = explain_missing_accelerator(refused(), Some(why));
+    assert_eq!(e.code, ErrorCode::Unsupported);
+    assert_eq!(
+        e.message,
+        format!("capability not available on this host: {why}")
+    );
+    assert_eq!(
+        e.details
+            .as_ref()
+            .and_then(|d| d.get("capability"))
+            .map(String::as_str),
+        Some("vm.start")
+    );
+    assert_eq!(explain_missing_accelerator(refused(), None), refused());
+    assert_eq!(explain_missing_accelerator(refused(), Some("")), refused());
+    // Another capability, or another code: untouched.
+    let other = PublicError::unsupported("capability not available on this host")
+        .with_detail("capability", lightvm_proto::Capability::VmLogs.as_str());
+    assert_eq!(explain_missing_accelerator(other.clone(), Some(why)), other);
+    let denied = PublicError::permission_denied("action not authorized by the effective policy")
+        .with_detail("capability", lightvm_proto::Capability::VmStart.as_str());
+    assert_eq!(
+        explain_missing_accelerator(denied.clone(), Some(why)),
+        denied
+    );
+}

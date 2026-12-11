@@ -529,6 +529,13 @@
             "null"
           ]
         },
+        "accelerator_problem": {
+          "description": "Why no accelerator was detected, when the backend knows (for\nexample QEMU's message from the probe; no host paths).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "backend": {
           "description": "Backend name.",
           "type": "string"

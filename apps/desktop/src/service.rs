@@ -869,6 +869,8 @@ pub struct ServiceState {
     pub backend: Option<String>,
     /// Accelerator reported by the service.
     pub accelerator: Option<String>,
+    /// Why the service found no accelerator, when it knows.
+    pub accelerator_problem: Option<String>,
     /// Host capacity reported by the service, if measured.
     pub host: Option<HostCapacity>,
     /// VMs of the catalog.
@@ -2662,6 +2664,7 @@ async fn execute(c: &mut Client, lanes: &Lanes, command: ServiceCommand) -> Resu
                 let mut s = lock(state);
                 s.backend = Some(k.backend);
                 s.accelerator = k.accelerator;
+                s.accelerator_problem = k.accelerator_problem;
                 s.policy = Some(k.parent_loss_policy);
                 s.host = k.host;
             }
