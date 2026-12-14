@@ -48,14 +48,14 @@ rfb-client = { path = "../../crates/rfb-client" }
 # service, without `qemu-backend` (ADR-0024).
 lightvm-proto = { path = "../../crates/lightvm-proto" }
 lightvm-service = { path = "../../crates/lightvm-service", default-features = false }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 tokio = { version = "=1.54.1", features = ["rt", "sync", "time", "macros"] }
 # Session reports (F5): screenshots read on demand are checked against their
 # SHA-256 and decoded for display (same versions as the rest of the
 # workspace; the UI never writes them to disk). `png` also encodes the
 # console screenshots.
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 png = "=0.18.1"
 
 # Native file and folder dialogs (no text field): Windows and macOS (AppKit);
