@@ -477,6 +477,26 @@ pub fn remove_stale_fallback_roots(dir: &Path) -> usize {
     n
 }
 
+/// Whether AF_UNIX sockets can be created and connected in `dir` (created
+/// if missing). Fails where the OS redirects the folder, for example
+/// `%LOCALAPPDATA%` seen by a process started from a packaged (MSIX) app:
+/// bind succeeds or not, but connecting returns error 10022 and the socket
+/// file cannot be deleted. The error says what went wrong.
+pub fn check_socket_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("chk-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let result = (|| {
+        let listener = bind(&path)?;
+        let client = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        client.connect(&SockAddr::unix(&path)?)?;
+        let _ = listener.accept()?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
 fn bind(path: &Path) -> io::Result<Socket> {
     let s = Socket::new(Domain::UNIX, Type::STREAM, None)?;
     s.bind(&SockAddr::unix(path)?)?;
@@ -1154,6 +1174,15 @@ mod tests {
         let t = reg.issue(vm, run, 1, &up).unwrap();
         assert!(t.socket_path.exists());
         reg.revoke_all();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn socket_dir_check_works_in_a_plain_folder_and_leaves_nothing() {
+        let base = short_dir("lvc");
+        let dir = base.join("p");
+        check_socket_dir(&dir).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&base);
     }
 

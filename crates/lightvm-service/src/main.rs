@@ -279,22 +279,43 @@ fn private_root(
     let max = qemu_backend::validate::UNIX_SOCKET_PATH_MAX;
     let fits = |p: &std::path::Path| p.as_os_str().len() + SOCKET_RESERVE <= max;
     let candidate = runtime_dir.map_or_else(|| root.join("p"), std::path::Path::to_path_buf);
-    if fits(&candidate) {
-        return Ok(candidate);
-    }
     let short = lightvm_service::display::fallback_root();
-    if !fits(&short) {
-        return Err((
-            4,
-            "catalog and temporary folder paths too long for the QEMU sockets: choose a catalog with a shorter path".into(),
-        ));
+    if !fits(&candidate) {
+        if !fits(&short) {
+            return Err((
+                4,
+                "catalog and temporary folder paths too long for the QEMU sockets: choose a catalog with a shorter path".into(),
+            ));
+        }
+        lightvm_service::diag!(
+            "lightvm-service: path {} too long for the QEMU sockets, private directory {}",
+            candidate.display(),
+            short.display()
+        );
+        return Ok(short);
     }
-    lightvm_service::diag!(
-        "lightvm-service: path {} too long for the QEMU sockets, private directory {}",
-        candidate.display(),
-        short.display()
-    );
-    Ok(short)
+    // A folder the OS redirects (for example %LOCALAPPDATA% when the
+    // service descends from a packaged app such as the Claude desktop app)
+    // takes the socket files but refuses connections: QEMU would start and
+    // the accelerator probe would fail with no visible reason.
+    match lightvm_service::display::check_socket_dir(&candidate) {
+        Ok(()) => Ok(candidate),
+        Err(e) if fits(&short) => {
+            lightvm_service::diag!(
+                "lightvm-service: sockets do not work in {} ({e}), private directory {}",
+                candidate.display(),
+                short.display()
+            );
+            Ok(short)
+        }
+        Err(e) => {
+            lightvm_service::diag!(
+                "lightvm-service: sockets do not work in {} ({e})",
+                candidate.display()
+            );
+            Ok(candidate)
+        }
+    }
 }
 
 /// Firmware directory, swtpm, storage helper folder (ADR-0030) and
