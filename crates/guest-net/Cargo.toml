@@ -15,8 +15,8 @@ publish.workspace = true
 smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp", "auto-icmp-echo-reply"] }
 # AF_UNIX stream to QEMU's `-netdev stream` (same crate and version as
 # qemu-backend and lightvm-service).
-socket2 = { version = "=0.6.5", features = ["all"] }
-tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+socket2 = { version = "=0.6.7", features = ["all"] }
+tokio = { version = "=1.54.2", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "=0.61.2"
