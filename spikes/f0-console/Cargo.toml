@@ -18,8 +18,8 @@ path = "src/main.rs"
 # Exact versions, no git sources (ADR-0023).
 [dependencies]
 rfb-client = { path = "../../crates/rfb-client" }
-serde_json = "=1.0.154"
-socket2 = { version = "=0.6.5", features = ["all"] }
+serde_json = "=1.0.157"
+socket2 = { version = "=0.6.7", features = ["all"] }
 png = "=0.18.1"
 
 [target.'cfg(windows)'.dependencies]
